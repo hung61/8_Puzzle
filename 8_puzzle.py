@@ -1,0 +1,576 @@
+import queue
+import random
+import sys
+import threading
+import time
+import tkinter as tk
+from collections import deque
+from tkinter import ttk
+
+GOAL = (1, 2, 3, 4, 5, 6, 7, 8, 0)
+DEFAULT_INITIAL = (1, 2, 3, 4, 0, 6, 7, 5, 8)
+
+MOVE_LABEL = {"Up": "↑ Up", "Down": "↓ Down", "Left": "← Left", "Right": "→ Right"}
+
+def is_solvable(state):
+    tiles = [t for t in state if t != 0]
+    inversions = sum(1 for i in range(len(tiles)) for j in range(i + 1, len(tiles)) if tiles[i] > tiles[j])
+    return inversions % 2 == 0
+
+def random_state():
+    while True:
+        cells = list(range(9))
+        random.shuffle(cells)
+        state = tuple(cells)
+        if state != GOAL and is_solvable(state):
+            return state
+
+class Node:
+    def __init__(self, state, parent=None, action=None, path_cost=0):
+        self.state = state
+        self.parent = parent
+        self.action = action
+        self.path_cost = path_cost
+
+class Problem:
+    def __init__(self, initial_state, goal_condition, actions, result, step_cost):
+        self.initial_state = initial_state
+        self.goal_condition = goal_condition
+        self.actions = actions
+        self.result = result
+        self.step_cost = step_cost
+
+    def is_goal(self, state):
+        return self.goal_condition(state)
+
+def make_actions(state):
+    r, c = divmod(state.index(0), 3)
+    acts = []
+    if r > 0:
+        acts.append("Up")
+    if r < 2:
+        acts.append("Down")
+    if c > 0:
+        acts.append("Left")
+    if c < 2:
+        acts.append("Right")
+    return acts
+
+def make_result(state, action):
+    delta = {"Up": -3, "Down": 3, "Left": -1, "Right": 1}[action]
+    i = state.index(0)
+    s = list(state)
+    s[i], s[i + delta] = s[i + delta], s[i]
+    return tuple(s)
+
+def make_step_cost(state, action):
+    return {"Up": 1, "Down": 1, "Left": 2, "Right": 2}[action]
+
+def child_node(problem, parent, action):
+    new_state = problem.result(parent.state, action)
+    cost = parent.path_cost + problem.step_cost(parent.state, action)
+    return Node(new_state, parent, action, cost)
+
+def solution_states(node):
+    path = []
+    while node is not None:
+        path.append(node.state)
+        node = node.parent
+    path.reverse()
+    return path
+
+def solution_actions(node):
+    actions = []
+    while node.parent is not None:
+        actions.append(node.action)
+        node = node.parent
+    actions.reverse()
+    return actions
+
+def bfs(problem):
+    node = Node(problem.initial_state)
+    if problem.is_goal(node.state):
+        return node, 0
+    frontier = deque([node])
+    in_frontier = {node.state}
+    explored = set()
+    expanded = 0
+    while frontier:
+        node = frontier.popleft()
+        in_frontier.discard(node.state)
+        explored.add(node.state)
+        expanded += 1
+        for action in problem.actions(node.state):
+            child = child_node(problem, node, action)
+            if child.state not in explored and child.state not in in_frontier:
+                if problem.is_goal(child.state):
+                    return child, expanded
+                frontier.append(child)
+                in_frontier.add(child.state)
+    return None, expanded
+
+def dfs(problem):
+    frontier = [Node(problem.initial_state)]
+    explored = set()
+    expanded = 0
+    while frontier:
+        node = frontier.pop()
+        if problem.is_goal(node.state):
+            return node, expanded
+        explored.add(node.state)
+        expanded += 1
+        for action in problem.actions(node.state):
+            child = child_node(problem, node, action)
+            if child.state not in explored:
+                frontier.append(child)
+    return None, expanded
+
+def pq_new():
+    return []
+
+def pq_is_empty(pq):
+    return len(pq) == 0
+
+def pq_enqueue(pq, node):
+    i = 0
+    while i < len(pq) and pq[i].path_cost <= node.path_cost:
+        i += 1
+    pq.insert(i, node)
+
+def pq_dequeue(pq):
+    if pq_is_empty(pq):
+        return None
+    return pq.pop(0)
+
+def pq_find(pq, state):
+    for n in pq:
+        if n.state == state:
+            return n
+    return None
+
+def pq_replace(pq, old_node, new_node):
+    pq.remove(old_node)
+    pq_enqueue(pq, new_node)
+
+def ucs(problem):
+    node = Node(problem.initial_state, path_cost=0)
+    frontier = pq_new()
+    pq_enqueue(frontier, node)
+    explored = set()
+    expanded = 0
+    while not pq_is_empty(frontier):
+        node = pq_dequeue(frontier)
+        if problem.is_goal(node.state):
+            return node, expanded
+        explored.add(node.state)
+        expanded += 1
+        for action in problem.actions(node.state):
+            child = child_node(problem, node, action)
+            in_frontier = pq_find(frontier, child.state)
+            if child.state not in explored and in_frontier is None:
+                pq_enqueue(frontier, child)
+            elif in_frontier is not None and in_frontier.path_cost > child.path_cost:
+                pq_replace(frontier, in_frontier, child)
+    return None, expanded
+
+SEARCHERS = {"BFS": bfs, "DFS": dfs, "UCS": ucs}
+PAD = 2
+TILE_COLOR = "#3b82f6"
+BLANK_COLOR = "#e5e7eb"
+SELECT_COLOR = "#f59e0b"
+CARD_BORDER = "#d1d5db"
+CARD_CURRENT = "#f59e0b"
+PANEL_BG = "#f3f4f6"
+
+BOARD_CELL = 44
+CARD_CELL = 28
+CARD_W, CARD_H, GAP = 120, 130, 6
+PAGE_SIZE = 60
+
+def board_px(cell):
+    return 3 * cell + 2 * PAD
+
+def draw_board(canvas, state, cell, tile_color=TILE_COLOR, selected=None):
+    canvas.delete("all")
+    font = ("Helvetica", max(8, int(cell * 0.45)), "bold")
+    for i, value in enumerate(state):
+        r, c = divmod(i, 3)
+        x0, y0 = PAD + c * cell, PAD + r * cell
+        x1, y1 = x0 + cell, y0 + cell
+        canvas.create_rectangle(x0, y0, x1, y1, fill=BLANK_COLOR if value == 0 else tile_color,
+                                outline="white", width=2)
+        if value != 0:
+            canvas.create_text((x0 + x1) / 2, (y0 + y1) / 2, text=str(value), fill="white", font=font)
+    if selected is not None:
+        r, c = divmod(selected, 3)
+        x0, y0 = PAD + c * cell + 2, PAD + r * cell + 2
+        canvas.create_rectangle(x0, y0, x0 + cell - 4, y0 + cell - 4, outline=SELECT_COLOR, width=3)
+
+class PuzzleApp:
+    def __init__(self, root):
+        self.root = root
+        root.title("8-Puzzle Solver")
+        root.geometry("1000x650")
+        root.minsize(820, 560)
+
+        self.initial = list(DEFAULT_INITIAL)
+        self.selected = None
+        self.busy = False
+        self._results = queue.Queue()
+
+        self.path_states = []
+        self.path_moves = []
+        self.cards = {}
+        self.page = 0
+        self._lo = 0
+        self.shown = 0
+        self.current = None
+        self._cols = 1
+
+        self._build_ui()
+        self._redraw_initial()
+        self.reset()
+        root.bind("<Key>", self._on_key)
+        root.bind_all("<MouseWheel>", self._on_wheel)
+        root.bind_all("<Button-4>", self._on_wheel)
+        root.bind_all("<Button-5>", self._on_wheel)
+
+    def _build_ui(self):
+        self.root.columnconfigure(0, weight=0)
+        self.root.columnconfigure(1, weight=1)
+        self.root.rowconfigure(0, weight=1)
+
+        sidebar = ttk.Frame(self.root, padding=8)
+        sidebar.grid(row=0, column=0, sticky="ns")
+        self._build_board_panel(sidebar)
+        self._build_control_panel(sidebar)
+        self._build_path_panel(self.root)
+
+        self.status_var = tk.StringVar()
+        ttk.Label(self.root, textvariable=self.status_var, relief="sunken", anchor="w",
+                  padding=(8, 3)).grid(row=1, column=0, columnspan=2, sticky="ew")
+
+    def _build_board_panel(self, parent):
+        g1 = ttk.Frame(parent, padding=8, relief="groove", borderwidth=2)
+        g1.pack(fill="x")
+
+        boards = ttk.Frame(g1)
+        boards.pack()
+        size = board_px(BOARD_CELL)
+
+        ttk.Label(boards, text="Initial").grid(row=0, column=0)
+        ttk.Label(boards, text="Goal").grid(row=0, column=1)
+        self.initial_canvas = tk.Canvas(boards, width=size, height=size, highlightthickness=0)
+        self.initial_canvas.grid(row=1, column=0, padx=(0, 10), pady=4)
+        self.initial_canvas.bind("<Button-1>", self._on_board_click)
+        goal_canvas = tk.Canvas(boards, width=size, height=size, highlightthickness=0)
+        goal_canvas.grid(row=1, column=1, pady=4)
+        draw_board(goal_canvas, GOAL, BOARD_CELL)
+
+        ttk.Label(g1, text="Click a cell, then press 0-8 (0 = blank)\nA number already on the board is swapped",
+                  justify="left", foreground="#555555").pack(anchor="w", pady=(2, 6))
+        self.random_btn = ttk.Button(g1, text="Random", command=self._on_random)
+        self.random_btn.pack(fill="x")
+
+    def _build_control_panel(self, parent):
+        g2 = ttk.Frame(parent, padding=8, relief="groove", borderwidth=2)
+        g2.pack(fill="x", pady=(8, 0))
+
+        row = ttk.Frame(g2)
+        row.pack(fill="x")
+        ttk.Label(row, text="Algorithm:").pack(side="left")
+        self.algo_box = ttk.Combobox(row, values=tuple(SEARCHERS), state="readonly", width=12)
+        self.algo_box.current(0)
+        self.algo_box.pack(side="left", padx=(8, 0), fill="x", expand=True)
+
+        self.run_btn = ttk.Button(g2, text="Run", command=self._on_run)
+        self.run_btn.pack(fill="x", pady=(8, 0))
+        btns = ttk.Frame(g2)
+        btns.pack(fill="x", pady=(4, 0))
+        btns.columnconfigure((0, 1), weight=1)
+        self.step_btn = ttk.Button(btns, text="Step", command=self._on_step)
+        self.step_btn.grid(row=0, column=0, sticky="ew", padx=(0, 2))
+        self.reset_btn = ttk.Button(btns, text="Reset", command=lambda: self.reset())
+        self.reset_btn.grid(row=0, column=1, sticky="ew", padx=(2, 0))
+
+        res = ttk.LabelFrame(g2, text="Results", padding=6)
+        res.pack(fill="x", pady=(10, 0))
+        res.columnconfigure(1, weight=1)
+        self.time_var, self.cost_var = tk.StringVar(), tk.StringVar()
+        self.nodes_var, self.step_var = tk.StringVar(), tk.StringVar()
+        for r, (name, var) in enumerate((("Time:", self.time_var), ("Cost:", self.cost_var),
+                                         ("Nodes expanded:", self.nodes_var), ("Step:", self.step_var))):
+            ttk.Label(res, text=name).grid(row=r, column=0, sticky="w")
+            ttk.Label(res, textvariable=var, anchor="e").grid(row=r, column=1, sticky="e", padx=(12, 0))
+
+    def _build_path_panel(self, parent):
+        self.path_group = ttk.Frame(parent, padding=6, relief="groove", borderwidth=2)
+        self.path_group.grid(row=0, column=1, sticky="nsew", padx=(0, 8), pady=(8, 0))
+        self.path_group.rowconfigure(1, weight=1)
+        self.path_group.columnconfigure(0, weight=1)
+
+        self.pager = ttk.Frame(self.path_group)
+        self.pager.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+        self.page_var = tk.StringVar()
+        for text, cmd in (("«", lambda: self._goto_page(0)), ("‹", lambda: self._goto_page(self.page - 1))):
+            ttk.Button(self.pager, text=text, width=3, command=cmd).pack(side="left", padx=(0, 2))
+        ttk.Label(self.pager, textvariable=self.page_var).pack(side="left", padx=8)
+        for text, cmd in (("»", lambda: self._goto_page(self._last_page())),
+                          ("›", lambda: self._goto_page(self.page + 1))):
+            ttk.Button(self.pager, text=text, width=3, command=cmd).pack(side="right", padx=(2, 0))
+        self.pager.grid_remove()
+
+        self.path_canvas = tk.Canvas(self.path_group, bg=PANEL_BG, highlightthickness=0, yscrollincrement=20)
+        vsb = ttk.Scrollbar(self.path_group, orient="vertical", command=self.path_canvas.yview)
+        self.path_canvas.configure(yscrollcommand=vsb.set)
+        self.path_canvas.grid(row=1, column=0, sticky="nsew")
+        vsb.grid(row=1, column=1, sticky="ns")
+
+        self.path_inner = tk.Frame(self.path_canvas, bg=PANEL_BG)
+        self.inner_id = self.path_canvas.create_window((0, 0), window=self.path_inner, anchor="nw")
+        self.path_inner.bind("<Configure>",
+                             lambda e: self.path_canvas.configure(scrollregion=self.path_canvas.bbox("all")))
+        self.path_canvas.bind("<Configure>", self._on_path_resize)
+
+        self.empty_label = tk.Label(self.path_inner, bg=PANEL_BG, fg="#6b7280",
+                                    text="No path yet. Press Run or Step")
+
+    def _redraw_initial(self):
+        draw_board(self.initial_canvas, self.initial, BOARD_CELL, selected=self.selected)
+
+    def _on_board_click(self, event):
+        if self.busy:
+            return
+        c, r = (event.x - PAD) // BOARD_CELL, (event.y - PAD) // BOARD_CELL
+        if 0 <= r < 3 and 0 <= c < 3:
+            self.selected = r * 3 + c
+            self._redraw_initial()
+
+    def _on_key(self, event):
+        if self.busy or self.selected is None or not event.char or event.char not in "012345678":
+            return
+        value = int(event.char)
+        old = self.initial[self.selected]
+        if value != old:
+            other = self.initial.index(value)
+            self.initial[other] = old
+            self.initial[self.selected] = value
+            self._redraw_initial()
+            self.reset()
+
+    def _on_random(self):
+        if self.busy:
+            return
+        self.initial = list(random_state())
+        self.selected = None
+        self._redraw_initial()
+        self.reset()
+
+    def set_busy(self, busy):
+        self.busy = busy
+        state = "disabled" if busy else "normal"
+        for w in (self.random_btn, self.run_btn, self.step_btn, self.reset_btn):
+            w.configure(state=state)
+        self.algo_box.configure(state="disabled" if busy else "readonly")
+
+    def _start_search(self, step_mode):
+        start = tuple(self.initial)
+        if not is_solvable(start):
+            self.set_status("This initial state is unsolvable (wrong parity). Change it or press Random")
+            return
+        algo = self.algo_box.get()
+        self.set_busy(True)
+        self.set_status(f"{algo} is running...")
+        threading.Thread(target=self._worker, args=(start, step_mode, algo), daemon=True).start()
+        self.root.after(50, self._poll_result)
+
+    def _worker(self, start, step_mode, algo):
+        try:
+            problem = Problem(start, lambda s: s == GOAL, make_actions, make_result, make_step_cost)
+            t0 = time.perf_counter()
+            node, expanded = SEARCHERS[algo](problem)
+            elapsed = time.perf_counter() - t0
+            self._results.put(("ok", node, elapsed, expanded, step_mode, algo))
+        except Exception as exc:
+            self._results.put(("error", exc))
+
+    def _poll_result(self):
+        try:
+            msg = self._results.get_nowait()
+        except queue.Empty:
+            self.root.after(50, self._poll_result)
+            return
+        self.set_busy(False)
+        if msg[0] == "error":
+            self.set_status(f"Search failed: {msg[1]}")
+            return
+        _, node, elapsed, expanded, step_mode, algo = msg
+        if node is None:
+            self.set_status("No solution found")
+            return
+        states = solution_states(node)
+        moves = [None] + solution_actions(node)
+        self._load_result(states, moves, node.path_cost, algo, elapsed, expanded, step_mode)
+
+    def _on_run(self):
+        if not self.path_states:
+            self._start_search(step_mode=False)
+        else:
+            self._show_upto(len(self.path_states) - 1, focus=False)
+
+    def _on_step(self):
+        if not self.path_states:
+            self._start_search(step_mode=True)
+        elif self.shown >= len(self.path_states):
+            self.set_status("Already at the last state of the path")
+        else:
+            self._show_upto(self.shown, focus=True)
+
+    def reset(self):
+        for card in self.cards.values():
+            card.destroy()
+        self.cards, self.path_states, self.path_moves = {}, [], []
+        self.shown, self.current, self.page, self._lo = 0, None, 0, 0
+        self._update_pager()
+        for var in (self.time_var, self.cost_var, self.nodes_var, self.step_var):
+            var.set("-")
+        self.empty_label.grid(row=0, column=0, padx=6, pady=6, sticky="nw")
+        self.path_canvas.yview_moveto(0)
+        self.set_status("")
+
+    def set_status(self, text):
+        self.status_var.set(text)
+
+    def _load_result(self, path_states, path_moves, path_cost, algo, elapsed, nodes_expanded, step_mode):
+        self.reset()
+        self.path_cost = path_cost
+        self.algo_name = algo
+        self.path_states, self.path_moves = list(path_states), list(path_moves)
+        cost = len(self.path_states) - 1
+        self.time_var.set(f"{elapsed * 1000:.2f} ms")
+        self.cost_var.set(str(self.path_cost if self.algo_name == "UCS" else cost))
+        self.nodes_var.set(nodes_expanded)
+        if step_mode:
+            self._show_upto(0, focus=True)
+        else:
+            self._show_upto(cost, focus=False)
+
+    def _show_upto(self, k, focus):
+        self.empty_label.grid_forget()
+        self.shown = max(self.shown, k + 1)
+        self._render_page(k // PAGE_SIZE if focus else self._last_page())
+        total = len(self.path_states) - 1
+        if focus:
+            self._set_current(k)
+            self.step_var.set(f"{k} / {total}")
+            self._scroll_to(k)
+        else:
+            self._set_current(None)
+            self.step_var.set(f"{total} / {total}")
+
+    def _make_card(self, i):
+        card = tk.Frame(self.path_inner, bg="white", width=CARD_W, height=CARD_H,
+                        highlightthickness=2, highlightbackground=CARD_BORDER)
+        card.pack_propagate(False)
+        px = board_px(CARD_CELL)
+        cv = tk.Canvas(card, width=px, height=px, bg="white", highlightthickness=0)
+        cv.pack(pady=(6, 2))
+        draw_board(cv, self.path_states[i], CARD_CELL)
+        caption = "Start" if i == 0 else f"{i}. {MOVE_LABEL[self.path_moves[i]]}"
+        tk.Label(card, text=caption, bg="white", font=("Helvetica", 9)).pack()
+        return card
+
+    def _place_card(self, i):
+        n = i - self._lo
+        self.cards[i].grid(row=n // self._cols, column=n % self._cols, padx=GAP, pady=GAP)
+
+    def _set_current(self, k):
+        old = self.cards.get(self.current)
+        if old is not None:
+            old.configure(highlightbackground=CARD_BORDER)
+        self.current = k
+        if k in self.cards:
+            self.cards[k].configure(highlightbackground=CARD_CURRENT)
+
+    def _last_page(self):
+        return (self.shown - 1) // PAGE_SIZE if self.shown else 0
+
+    def _page_bounds(self, page):
+        lo = page * PAGE_SIZE
+        return lo, min(self.shown, lo + PAGE_SIZE)
+
+    def _render_page(self, page):
+        page = max(0, min(page, self._last_page()))
+        if page != self.page:
+            for card in self.cards.values():
+                card.destroy()
+            self.cards = {}
+            self.path_canvas.yview_moveto(0)
+        self.page = page
+        lo, hi = self._page_bounds(page)
+        self._lo = lo
+        for i in range(lo, hi):
+            if i not in self.cards:
+                self.cards[i] = self._make_card(i)
+                self._place_card(i)
+        if self.current in self.cards:
+            self.cards[self.current].configure(highlightbackground=CARD_CURRENT)
+        self._update_pager()
+
+    def _goto_page(self, page):
+        if self.shown:
+            self._render_page(page)
+
+    def _update_pager(self):
+        if self.shown > PAGE_SIZE:
+            lo, hi = self._page_bounds(self.page)
+            self.page_var.set(f"Page {self.page + 1} / {self._last_page() + 1}   (steps {lo}-{hi - 1})")
+            self.pager.grid()
+        else:
+            self.pager.grid_remove()
+
+    def _scroll_to(self, k):
+        self.root.update_idletasks()
+        total_h = self.path_inner.winfo_height()
+        if total_h <= 0:
+            return
+        top, bottom = self.path_canvas.yview()
+        card = self.cards[k]
+        card_top = (card.winfo_y() - GAP) / total_h
+        card_bottom = (card.winfo_y() + card.winfo_height() + GAP) / total_h
+        if card_bottom > bottom:
+            self.path_canvas.yview_moveto(card_bottom - (bottom - top))
+        elif card_top < top:
+            self.path_canvas.yview_moveto(card_top)
+
+    def _on_path_resize(self, event):
+        self.path_canvas.itemconfigure(self.inner_id, width=event.width)
+        cols = max(1, event.width // (CARD_W + 2 * GAP))
+        if cols != self._cols:
+            for c in range(max(cols, self._cols) + 1):
+                self.path_inner.columnconfigure(c, weight=1 if c < cols else 0)
+            self._cols = cols
+            for i in list(self.cards):
+                self._place_card(i)
+
+    def _on_wheel(self, event):
+        try:
+            widget = self.root.winfo_containing(event.x_root, event.y_root)
+        except KeyError:
+            return
+        if widget is None or not str(widget).startswith(str(self.path_group)):
+            return
+        if event.num == 4:
+            delta = -1
+        elif event.num == 5:
+            delta = 1
+        elif sys.platform == "darwin":
+            delta = -event.delta
+        else:
+            delta = -int(event.delta / 120)
+        self.path_canvas.yview_scroll(delta, "units")
+
+if __name__ == "__main__":
+    app_root = tk.Tk()
+    PuzzleApp(app_root)
+    app_root.mainloop()
