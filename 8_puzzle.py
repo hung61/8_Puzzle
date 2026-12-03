@@ -173,7 +173,35 @@ def ucs(problem):
                 pq_replace(frontier, in_frontier, child)
     return None, expanded
 
-SEARCHERS = {"BFS": bfs, "DFS": dfs, "UCS": ucs}
+CUTOFF = "cutoff"
+
+def dls(problem, limit):
+    expanded = [0]
+    def recursive_dls(node, limit):
+        if problem.is_goal(node.state):
+            return node
+        elif limit == 0:
+            return CUTOFF
+        else:
+            expanded[0] += 1
+            cutoff_occurred = False
+            for action in problem.actions(node.state):
+                child = child_node(problem, node, action)
+                result = recursive_dls(child, limit - 1)
+                if result == CUTOFF:
+                    cutoff_occurred = True
+                elif result is not None:
+                    return result
+            if cutoff_occurred:
+                return CUTOFF
+            else:
+                return None
+
+    result = recursive_dls(Node(problem.initial_state), limit)
+    return result, expanded[0]
+
+SEARCHERS = {"BFS": bfs, "DFS": dfs, "UCS": ucs, "DLS": dls}
+DLS_MAX_LIMIT = 50
 PAD = 2
 TILE_COLOR = "#3b82f6"
 BLANK_COLOR = "#e5e7eb"
@@ -282,6 +310,15 @@ class PuzzleApp:
         self.algo_box = ttk.Combobox(row, values=tuple(SEARCHERS), state="readonly", width=12)
         self.algo_box.current(0)
         self.algo_box.pack(side="left", padx=(8, 0), fill="x", expand=True)
+        self.algo_box.bind("<<ComboboxSelected>>", self._on_algo_change)
+
+        self.limit_row = ttk.Frame(g2)
+        ttk.Label(self.limit_row, text="Limit:").pack(side="left")
+        self.limit_var = tk.StringVar(value="5")
+        self.limit_box = ttk.Spinbox(self.limit_row, from_=0, to=DLS_MAX_LIMIT, increment=1, width=12,
+                                     textvariable=self.limit_var, validate="key",
+                                     validatecommand=(self.root.register(lambda v: v == "" or v.isdigit()), "%P"))
+        self.limit_box.pack(side="left", padx=(8, 0), fill="x", expand=True)
 
         self.run_btn = ttk.Button(g2, text="Run", command=self._on_run)
         self.run_btn.pack(fill="x", pady=(8, 0))
@@ -366,12 +403,20 @@ class PuzzleApp:
         self._redraw_initial()
         self.reset()
 
+    def _on_algo_change(self, _event=None):
+        if self.algo_box.get() == "DLS":
+            self.limit_row.pack(fill="x", pady=(6, 0), before=self.run_btn)
+        else:
+            self.limit_row.pack_forget()
+        self.reset()
+
     def set_busy(self, busy):
         self.busy = busy
         state = "disabled" if busy else "normal"
         for w in (self.random_btn, self.run_btn, self.step_btn, self.reset_btn):
             w.configure(state=state)
         self.algo_box.configure(state="disabled" if busy else "readonly")
+        self.limit_box.configure(state="disabled" if busy else "normal")
 
     def _start_search(self, step_mode):
         start = tuple(self.initial)
@@ -379,16 +424,29 @@ class PuzzleApp:
             self.set_status("This initial state is unsolvable (wrong parity). Change it or press Random")
             return
         algo = self.algo_box.get()
+        limit = None
+        if algo == "DLS":
+            try:
+                limit = int(self.limit_var.get())
+            except ValueError:
+                self.set_status("Limit must be an integer >= 0")
+                return
+            limit = max(0, min(limit, DLS_MAX_LIMIT))
+            self.limit_var.set(str(limit))
+        self._limit = limit
         self.set_busy(True)
         self.set_status(f"{algo} is running...")
-        threading.Thread(target=self._worker, args=(start, step_mode, algo), daemon=True).start()
+        threading.Thread(target=self._worker, args=(start, step_mode, algo, limit), daemon=True).start()
         self.root.after(50, self._poll_result)
 
-    def _worker(self, start, step_mode, algo):
+    def _worker(self, start, step_mode, algo, limit=None):
         try:
             problem = Problem(start, lambda s: s == GOAL, make_actions, make_result, make_step_cost)
             t0 = time.perf_counter()
-            node, expanded = SEARCHERS[algo](problem)
+            if algo == "DLS":
+                node, expanded = dls(problem, limit)
+            else:
+                node, expanded = SEARCHERS[algo](problem)
             elapsed = time.perf_counter() - t0
             self._results.put(("ok", node, elapsed, expanded, step_mode, algo))
         except Exception as exc:
@@ -405,6 +463,9 @@ class PuzzleApp:
             self.set_status(f"Search failed: {msg[1]}")
             return
         _, node, elapsed, expanded, step_mode, algo = msg
+        if node == CUTOFF:
+            self.set_status(f"No solution within depth limit {self._limit}. Try a larger limit")
+            return
         if node is None:
             self.set_status("No solution found")
             return
