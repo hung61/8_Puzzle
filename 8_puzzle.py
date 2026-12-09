@@ -1,3 +1,4 @@
+import itertools
 import queue
 import random
 import sys
@@ -125,55 +126,122 @@ def dfs(problem):
                 frontier.append(child)
     return None, expanded
 
-def pq_new():
-    return []
+class PriorityQueue:
+    def __init__(self, order):
+        self.order = order
+        self.nodes = []
 
-def pq_is_empty(pq):
-    return len(pq) == 0
+    def insert(self, node):
+        self.nodes.append(node)
 
-def pq_enqueue(pq, node):
-    i = 0
-    while i < len(pq) and pq[i].path_cost <= node.path_cost:
-        i += 1
-    pq.insert(i, node)
+    def pop(self):
+        best = min(self.nodes, key=self.order)
+        self.nodes.remove(best)
+        return best
 
-def pq_dequeue(pq):
-    if pq_is_empty(pq):
+    def find(self, state):
+        for node in self.nodes:
+            if node.state == state:
+                return node
         return None
-    return pq.pop(0)
 
-def pq_find(pq, state):
-    for n in pq:
-        if n.state == state:
-            return n
-    return None
+    def remove(self, node):
+        self.nodes.remove(node)
 
-def pq_replace(pq, old_node, new_node):
-    pq.remove(old_node)
-    pq_enqueue(pq, new_node)
+    def is_empty(self):
+        return len(self.nodes) == 0
+
+    def __contains__(self, state):
+        return self.find(state) is not None
 
 def ucs(problem):
     node = Node(problem.initial_state, path_cost=0)
-    frontier = pq_new()
-    pq_enqueue(frontier, node)
+    frontier = PriorityQueue(order=lambda n: n.path_cost)
+    frontier.insert(node)
     explored = set()
     expanded = 0
-    while not pq_is_empty(frontier):
-        node = pq_dequeue(frontier)
+    while not frontier.is_empty():
+        node = frontier.pop()
         if problem.is_goal(node.state):
             return node, expanded
         explored.add(node.state)
         expanded += 1
         for action in problem.actions(node.state):
             child = child_node(problem, node, action)
-            in_frontier = pq_find(frontier, child.state)
-            if child.state not in explored and in_frontier is None:
-                pq_enqueue(frontier, child)
-            elif in_frontier is not None and in_frontier.path_cost > child.path_cost:
-                pq_replace(frontier, in_frontier, child)
+            if child.state not in explored and child.state not in frontier:
+                frontier.insert(child)
+            elif child.state in frontier:
+                existing = frontier.find(child.state)
+                if existing.path_cost > child.path_cost:
+                    frontier.remove(existing)
+                    frontier.insert(child)
     return None, expanded
 
-CUTOFF = "cutoff"
+def h_misplaced(node):
+    return sum(1 for i, tile in enumerate(node.state) if tile != 0 and tile != GOAL[i])
+
+def h_manhattan(node):
+    total = 0
+    for i, tile in enumerate(node.state):
+        if tile != 0:
+            r1, c1 = divmod(i, 3)
+            r2, c2 = divmod(GOAL.index(tile), 3)
+            total += abs(r1 - r2) + abs(c1 - c2)
+    return total
+
+HEURISTICS = {"Misplaced tiles": h_misplaced, "Manhattan distance": h_manhattan}
+
+def gbfs(problem, h):
+    node = Node(problem.initial_state)
+    frontier = PriorityQueue(order=h)
+    frontier.insert(node)
+    explored = set()
+    expanded = 0
+    while not frontier.is_empty():
+        node = frontier.pop()
+        if problem.is_goal(node.state):
+            return node, expanded
+        explored.add(node.state)
+        expanded += 1
+        for action in problem.actions(node.state):
+            child = child_node(problem, node, action)
+            if child.state not in explored and child.state not in frontier:
+                frontier.insert(child)
+            elif child.state in frontier:
+                existing = frontier.find(child.state)
+                if h(child) < h(existing):
+                    frontier.remove(existing)
+                    frontier.insert(child)
+    return None, expanded
+
+def g(node):
+    return node.path_cost
+
+def astar(problem, h):
+    def f(node):
+        return g(node) + h(node)
+
+    node = Node(problem.initial_state)
+    frontier = PriorityQueue(order=f)
+    frontier.insert(node)
+    explored = set()
+    expanded = 0
+    while not frontier.is_empty():
+        node = frontier.pop()
+        if problem.is_goal(node.state):
+            return node, expanded
+        explored.add(node.state)
+        expanded += 1
+        for action in problem.actions(node.state):
+            child = child_node(problem, node, action)
+            if child.state not in explored and child.state not in frontier:
+                frontier.insert(child)
+            elif child.state in frontier:
+                existing = frontier.find(child.state)
+                if f(child) < f(existing):
+                    frontier.remove(existing)
+                    frontier.insert(child)
+    return None, expanded
 
 def dls(problem, limit):
     expanded = [0]
@@ -181,26 +249,34 @@ def dls(problem, limit):
         if problem.is_goal(node.state):
             return node
         elif limit == 0:
-            return CUTOFF
+            return "cutoff"
         else:
             expanded[0] += 1
             cutoff_occurred = False
             for action in problem.actions(node.state):
                 child = child_node(problem, node, action)
                 result = recursive_dls(child, limit - 1)
-                if result == CUTOFF:
+                if result == "cutoff":
                     cutoff_occurred = True
                 elif result is not None:
                     return result
             if cutoff_occurred:
-                return CUTOFF
+                return "cutoff"
             else:
                 return None
 
     result = recursive_dls(Node(problem.initial_state), limit)
     return result, expanded[0]
 
-SEARCHERS = {"BFS": bfs, "DFS": dfs, "UCS": ucs, "DLS": dls}
+def ids(problem):
+    total_expanded = 0
+    for depth in itertools.count(0):
+        result, expanded = dls(problem, depth)
+        total_expanded += expanded
+        if result != "cutoff":
+            return result, total_expanded
+
+SEARCHERS = {"BFS": bfs, "DFS": dfs, "UCS": ucs, "DLS": dls, "IDS": ids, "GBFS": gbfs, "A*": astar}
 DLS_MAX_LIMIT = 50
 PAD = 2
 TILE_COLOR = "#3b82f6"
@@ -214,6 +290,8 @@ BOARD_CELL = 44
 CARD_CELL = 28
 CARD_W, CARD_H, GAP = 120, 130, 6
 PAGE_SIZE = 60
+
+SKIP_FROM = 31
 
 def board_px(cell):
     return 3 * cell + 2 * PAD
@@ -234,12 +312,60 @@ def draw_board(canvas, state, cell, tile_color=TILE_COLOR, selected=None):
         x0, y0 = PAD + c * cell + 2, PAD + r * cell + 2
         canvas.create_rectangle(x0, y0, x0 + cell - 4, y0 + cell - 4, outline=SELECT_COLOR, width=3)
 
+class AnimBoard:
+    FRAMES = 12
+
+    def __init__(self, parent, cell=110):
+        self.cell, self.state, self.busy, self._job = cell, None, False, None
+        px = board_px(cell)
+        self.cv = tk.Canvas(parent, width=px, height=px, bg=BLANK_COLOR, highlightthickness=0)
+        self.tiles = {}
+
+    def _xy(self, idx):
+        r, c = divmod(idx, 3)
+        return PAD + c * self.cell, PAD + r * self.cell
+
+    def set_state(self, state):
+        if self._job:
+            self.cv.after_cancel(self._job)
+        self._job, self.busy = None, False
+        self.cv.delete("all")
+        self.tiles.clear()
+        self.state = tuple(state)
+        font = ("Helvetica", int(self.cell * 0.45), "bold")
+        for i, v in enumerate(self.state):
+            if v == 0:
+                continue
+            x, y = self._xy(i)
+            rect = self.cv.create_rectangle(x, y, x + self.cell, y + self.cell,
+                                            fill=TILE_COLOR, outline="white", width=3)
+            txt = self.cv.create_text(x + self.cell / 2, y + self.cell / 2,
+                                      text=str(v), fill="white", font=font)
+            self.tiles[v] = (rect, txt)
+
+    def slide(self, new_state, ms):
+        old = self.state
+        b_old, b_new = old.index(0), new_state.index(0)
+        tile = old[b_new]
+        (x0, y0), (x1, y1) = self._xy(b_new), self._xy(b_old)
+        dx, dy = (x1 - x0) / self.FRAMES, (y1 - y0) / self.FRAMES
+        self.busy = True
+
+        def tick(n=0):
+            if n == self.FRAMES:
+                self.state, self._job, self.busy = tuple(new_state), None, False
+                return
+            for item in self.tiles[tile]:
+                self.cv.move(item, dx, dy)
+            self._job = self.cv.after(max(1, ms // self.FRAMES), tick, n + 1)
+        tick()
+
 class PuzzleApp:
     def __init__(self, root):
         self.root = root
         root.title("8-Puzzle Solver")
-        root.geometry("1000x650")
-        root.minsize(820, 560)
+        root.geometry("1100x760")
+        root.minsize(900, 700)
 
         self.initial = list(DEFAULT_INITIAL)
         self.selected = None
@@ -254,6 +380,7 @@ class PuzzleApp:
         self.shown = 0
         self.current = None
         self._cols = 1
+        self.playing, self.pos, self._job = False, 0, None
 
         self._build_ui()
         self._redraw_initial()
@@ -320,6 +447,13 @@ class PuzzleApp:
                                      validatecommand=(self.root.register(lambda v: v == "" or v.isdigit()), "%P"))
         self.limit_box.pack(side="left", padx=(8, 0), fill="x", expand=True)
 
+        self.heur_row = ttk.Frame(g2)
+        ttk.Label(self.heur_row, text="Heuristic:").pack(side="left")
+        self.heur_box = ttk.Combobox(self.heur_row, values=tuple(HEURISTICS), state="readonly", width=14)
+        self.heur_box.current(0)
+        self.heur_box.pack(side="left", padx=(8, 0), fill="x", expand=True)
+        self.heur_box.bind("<<ComboboxSelected>>", lambda e: self.reset())
+
         self.run_btn = ttk.Button(g2, text="Run", command=self._on_run)
         self.run_btn.pack(fill="x", pady=(8, 0))
         btns = ttk.Frame(g2)
@@ -340,25 +474,46 @@ class PuzzleApp:
             ttk.Label(res, text=name).grid(row=r, column=0, sticky="w")
             ttk.Label(res, textvariable=var, anchor="e").grid(row=r, column=1, sticky="e", padx=(12, 0))
 
+    def _build_stage(self, parent):
+        stage = ttk.Frame(parent, padding=8, relief="groove", borderwidth=2)
+        stage.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        self.board = AnimBoard(stage, cell=60)
+        self.board.cv.pack()
+        self.move_var = tk.StringVar()
+        ttk.Label(stage, textvariable=self.move_var, font=("Helvetica", 11, "bold")).pack(pady=(6, 0))
+        bar = ttk.Frame(stage)
+        bar.pack(pady=4)
+        ttk.Button(bar, text="Back", command=lambda: self._step(-1)).pack(side="left")
+        ttk.Label(bar, text="Speed").pack(side="left", padx=(14, 4))
+        self.speed = tk.DoubleVar(value=450)
+        ttk.Scale(bar, from_=850, to=50, variable=self.speed, length=140).pack(side="left")
+        self.skip_btn = ttk.Button(bar, text="Skip", command=self._skip)
+
     def _build_path_panel(self, parent):
-        self.path_group = ttk.Frame(parent, padding=6, relief="groove", borderwidth=2)
+        self.path_group = ttk.Frame(parent)
         self.path_group.grid(row=0, column=1, sticky="nsew", padx=(0, 8), pady=(8, 0))
         self.path_group.rowconfigure(1, weight=1)
         self.path_group.columnconfigure(0, weight=1)
+        self._build_stage(self.path_group)
 
-        self.pager = ttk.Frame(self.path_group)
+        self.film = ttk.Frame(self.path_group, padding=8, relief="groove", borderwidth=2)
+        self.film.grid(row=1, column=0, sticky="nsew")
+        self.film.rowconfigure(1, weight=1)
+        self.film.columnconfigure(0, weight=1)
+
+        self.pager = ttk.Frame(self.film)
         self.pager.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 4))
         self.page_var = tk.StringVar()
-        for text, cmd in (("«", lambda: self._goto_page(0)), ("‹", lambda: self._goto_page(self.page - 1))):
+        for text, cmd in (("<<", lambda: self._goto_page(0)), ("<", lambda: self._goto_page(self.page - 1))):
             ttk.Button(self.pager, text=text, width=3, command=cmd).pack(side="left", padx=(0, 2))
         ttk.Label(self.pager, textvariable=self.page_var).pack(side="left", padx=8)
-        for text, cmd in (("»", lambda: self._goto_page(self._last_page())),
-                          ("›", lambda: self._goto_page(self.page + 1))):
+        for text, cmd in ((">>", lambda: self._goto_page(self._last_page())),
+                          (">", lambda: self._goto_page(self.page + 1))):
             ttk.Button(self.pager, text=text, width=3, command=cmd).pack(side="right", padx=(2, 0))
         self.pager.grid_remove()
 
-        self.path_canvas = tk.Canvas(self.path_group, bg=PANEL_BG, highlightthickness=0, yscrollincrement=20)
-        vsb = ttk.Scrollbar(self.path_group, orient="vertical", command=self.path_canvas.yview)
+        self.path_canvas = tk.Canvas(self.film, bg=PANEL_BG, highlightthickness=0, yscrollincrement=20)
+        vsb = ttk.Scrollbar(self.film, orient="vertical", command=self.path_canvas.yview)
         self.path_canvas.configure(yscrollcommand=vsb.set)
         self.path_canvas.grid(row=1, column=0, sticky="nsew")
         vsb.grid(row=1, column=1, sticky="ns")
@@ -404,10 +559,13 @@ class PuzzleApp:
         self.reset()
 
     def _on_algo_change(self, _event=None):
-        if self.algo_box.get() == "DLS":
+        algo = self.algo_box.get()
+        self.limit_row.pack_forget()
+        self.heur_row.pack_forget()
+        if algo == "DLS":
             self.limit_row.pack(fill="x", pady=(6, 0), before=self.run_btn)
-        else:
-            self.limit_row.pack_forget()
+        elif algo in ("GBFS", "A*"):
+            self.heur_row.pack(fill="x", pady=(6, 0), before=self.run_btn)
         self.reset()
 
     def set_busy(self, busy):
@@ -417,6 +575,7 @@ class PuzzleApp:
             w.configure(state=state)
         self.algo_box.configure(state="disabled" if busy else "readonly")
         self.limit_box.configure(state="disabled" if busy else "normal")
+        self.heur_box.configure(state="disabled" if busy else "readonly")
 
     def _start_search(self, step_mode):
         start = tuple(self.initial)
@@ -436,15 +595,19 @@ class PuzzleApp:
         self._limit = limit
         self.set_busy(True)
         self.set_status(f"{algo} is running...")
-        threading.Thread(target=self._worker, args=(start, step_mode, algo, limit), daemon=True).start()
+        threading.Thread(target=self._worker, args=(start, step_mode, algo, limit, self.heur_box.get()), daemon=True).start()
         self.root.after(50, self._poll_result)
 
-    def _worker(self, start, step_mode, algo, limit=None):
+    def _worker(self, start, step_mode, algo, limit=None, heur=None):
         try:
             problem = Problem(start, lambda s: s == GOAL, make_actions, make_result, make_step_cost)
             t0 = time.perf_counter()
             if algo == "DLS":
                 node, expanded = dls(problem, limit)
+            elif algo == "GBFS":
+                node, expanded = gbfs(problem, HEURISTICS[heur])
+            elif algo == "A*":
+                node, expanded = astar(problem, HEURISTICS[heur])
             else:
                 node, expanded = SEARCHERS[algo](problem)
             elapsed = time.perf_counter() - t0
@@ -463,7 +626,7 @@ class PuzzleApp:
             self.set_status(f"Search failed: {msg[1]}")
             return
         _, node, elapsed, expanded, step_mode, algo = msg
-        if node == CUTOFF:
+        if node == "cutoff":
             self.set_status(f"No solution within depth limit {self._limit}. Try a larger limit")
             return
         if node is None:
@@ -473,21 +636,74 @@ class PuzzleApp:
         moves = [None] + solution_actions(node)
         self._load_result(states, moves, node.path_cost, algo, elapsed, expanded, step_mode)
 
+    def _ms(self):
+        return int(self.speed.get())
+
     def _on_run(self):
+        if self.playing:
+            return self._pause()
         if not self.path_states:
-            self._start_search(step_mode=False)
-        else:
-            self._show_upto(len(self.path_states) - 1, focus=False)
+            return self._start_search(step_mode=False)
+        if self.pos >= len(self.path_states) - 1:
+            self._jump(0)
+        self._play()
 
     def _on_step(self):
+        self._step(+1)
+
+    def _play(self):
+        self.playing = True
+        self.run_btn.configure(text="Pause")
+        self._tick()
+
+    def _tick(self):
+        if not self.playing:
+            return
+        if self.pos >= len(self.path_states) - 1:
+            return self._pause()
+        self._step(+1)
+        self._job = self.root.after(self._ms() + 120, self._tick)
+
+    def _pause(self):
+        self.playing = False
+        if self._job:
+            self.root.after_cancel(self._job)
+            self._job = None
+        self.run_btn.configure(text="Run")
+
+    def _step(self, d):
+        if self.board.busy or self.busy:
+            return
         if not self.path_states:
-            self._start_search(step_mode=True)
-        elif self.shown >= len(self.path_states):
-            self.set_status("Already at the last state of the path")
-        else:
-            self._show_upto(self.shown, focus=True)
+            return self._start_search(step_mode=True)
+        nxt = self.pos + d
+        if 0 <= nxt < len(self.path_states):
+            self.pos = nxt
+            self.board.slide(self.path_states[nxt], self._ms())
+            self._show_upto(nxt, focus=True)
+
+    def _skip(self):
+        self._jump(len(self.path_states) - 1)
+
+    def _update_skip(self):
+        show = SKIP_FROM <= self.pos < len(self.path_states) - 1
+        if show and not self.skip_btn.winfo_ismapped():
+            self.skip_btn.pack(side="left", padx=(14, 0))
+        elif not show and self.skip_btn.winfo_ismapped():
+            self.skip_btn.pack_forget()
+
+    def _jump(self, i):
+        self._pause()
+        self.pos = i
+        self.board.set_state(self.path_states[i])
+        self._show_upto(i, focus=True)
 
     def reset(self):
+        self._pause()
+        self.pos = 0
+        self.board.set_state(tuple(self.initial))
+        self.move_var.set("")
+        self.skip_btn.pack_forget()
         for card in self.cards.values():
             card.destroy()
         self.cards, self.path_states, self.path_moves = {}, [], []
@@ -509,14 +725,18 @@ class PuzzleApp:
         self.path_states, self.path_moves = list(path_states), list(path_moves)
         cost = len(self.path_states) - 1
         self.time_var.set(f"{elapsed * 1000:.2f} ms")
-        self.cost_var.set(str(self.path_cost if self.algo_name == "UCS" else cost))
+        self.cost_var.set(str(self.path_cost if self.algo_name in ("UCS", "A*") else cost))
         self.nodes_var.set(nodes_expanded)
+        self.pos = 0
+        self.board.set_state(self.path_states[0])
+        self._show_upto(0, focus=True)
         if step_mode:
-            self._show_upto(0, focus=True)
+            self._step(+1)
         else:
-            self._show_upto(cost, focus=False)
+            self._play()
 
     def _show_upto(self, k, focus):
+        self._update_skip()
         self.empty_label.grid_forget()
         self.shown = max(self.shown, k + 1)
         self._render_page(k // PAGE_SIZE if focus else self._last_page())
@@ -524,6 +744,7 @@ class PuzzleApp:
         if focus:
             self._set_current(k)
             self.step_var.set(f"{k} / {total}")
+            self.move_var.set("Start" if k == 0 else f"{MOVE_LABEL[self.path_moves[k]]}")
             self._scroll_to(k)
         else:
             self._set_current(None)
@@ -538,7 +759,10 @@ class PuzzleApp:
         cv.pack(pady=(6, 2))
         draw_board(cv, self.path_states[i], CARD_CELL)
         caption = "Start" if i == 0 else f"{i}. {MOVE_LABEL[self.path_moves[i]]}"
-        tk.Label(card, text=caption, bg="white", font=("Helvetica", 9)).pack()
+        lbl = tk.Label(card, text=caption, bg="white", font=("Helvetica", 9))
+        lbl.pack()
+        for w in (card, cv, lbl):
+            w.bind("<Button-1>", lambda e, i=i: self._jump(i))
         return card
 
     def _place_card(self, i):
