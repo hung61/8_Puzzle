@@ -66,6 +66,14 @@ def make_result(state, action):
     s[i], s[i + delta] = s[i + delta], s[i]
     return tuple(s)
 
+def make_results(state, action):
+    r, c = divmod(state.index(0), 3)
+    room = {"Up": r, "Down": 2 - r, "Left": c, "Right": 2 - c}[action]
+    results = [make_result(state, action)]
+    if room >= 2:
+        results.append(make_result(results[0], action))
+    return results
+
 def make_step_cost(state, action):
     return {"Up": 1, "Down": 1, "Left": 2, "Right": 2}[action]
 
@@ -89,6 +97,26 @@ def solution_actions(node):
         node = node.parent
     actions.reverse()
     return actions
+
+class PlanNode:
+    def __init__(self, state, action=None, kids=None):
+        self.state = state
+        self.action = action
+        self.kids = kids or []
+        self.collapsed = False
+        self.x = self.y = 0
+
+def build_plan_tree(state, plan):
+    if plan == []:
+        return PlanNode(state)
+    action, conditional_plan = plan
+    return PlanNode(state, action, [build_plan_tree(s, p) for s, p in conditional_plan.items()])
+
+def count_plan_nodes(node):
+    return 1 + sum(count_plan_nodes(kid) for kid in node.kids)
+
+def plan_height(node):
+    return 1 + max(plan_height(kid) for kid in node.kids) if node.kids else 0
 
 def bfs(problem):
     node = Node(problem.initial_state)
@@ -322,6 +350,62 @@ def simulated_annealing(problem, h, T_0, alpha):
             if r < p:
                 current = next_node
 
+def local_beam_search(problem, h, k):
+    def value(node):
+        return -h(node)
+
+    states = [Node(random_state()) for _ in range(k)]
+    expanded = 0
+    for _ in range(BEAM_MAX_ITER):
+        for node in states:
+            if problem.is_goal(node.state):
+                return node, expanded
+
+        successors = []
+        for node in states:
+            expanded += 1
+            for action in problem.actions(node.state):
+                successors.append(child_node(problem, node, action))
+
+        if not successors:
+            return None, expanded
+
+        states = sorted(successors, key=value, reverse=True)[:k]
+    return None, expanded
+
+def and_or_search(problem):
+    expanded = [0]
+
+    def or_search(state, problem, path):
+        if problem.is_goal(state):
+            return []
+        if state in path:
+            return FAILURE
+        if len(path) >= depth_limit:
+            return FAILURE
+
+        expanded[0] += 1
+        for action in problem.actions(state):
+            plan = and_search(problem.result(state, action), problem, path + [state])
+            if plan != FAILURE:
+                return [action, plan]
+        return FAILURE
+
+    def and_search(states, problem, path):
+        conditional_plan = {}
+        for state in states:
+            plan = or_search(state, problem, path)
+            if plan == FAILURE:
+                return FAILURE
+            conditional_plan[state] = plan
+        return conditional_plan
+
+    for depth_limit in range(1, AND_OR_MAX_DEPTH + 1):
+        plan = or_search(problem.initial_state, problem, [])
+        if plan != FAILURE:
+            return plan, expanded[0]
+    return FAILURE, expanded[0]
+
 def dls(problem, limit):
     expanded = [0]
     def recursive_dls(node, limit):
@@ -356,11 +440,22 @@ def ids(problem):
             return result, total_expanded
 
 SEARCHERS = {"BFS": bfs, "DFS": dfs, "UCS": ucs, "DLS": dls, "IDS": ids, "GBFS": gbfs, "A*": astar, "RBFS": rbfs, "Hill climbing": hill_climbing,
-             "Simulated annealing": simulated_annealing}
+             "Simulated annealing": simulated_annealing, "Local beam": local_beam_search,
+             "AND-OR": and_or_search}
 DLS_MAX_LIMIT = 50
 SA_T_MIN = 0.01
 SA_DEFAULT_T0 = "3"
 SA_DEFAULT_ALPHA = "0.9"
+BEAM_MAX_ITER = 1000
+BEAM_DEFAULT_K = "3"
+BEAM_MAX_K = 50
+FAILURE = "failure"
+AND_OR_MAX_DEPTH = 8
+TREE_HGAP = 16
+TREE_VGAP = 44
+TREE_PAD = 12
+TREE_EDGE = "#9ca3af"
+TREE_GOAL = "#22c55e"
 PAD = 2
 TILE_COLOR = "#3b82f6"
 BLANK_COLOR = "#e5e7eb"
@@ -464,6 +559,7 @@ class PuzzleApp:
         self.current = None
         self._cols = 1
         self.playing, self.pos, self._job = False, 0, None
+        self.plan_root, self.levels, self.tree_widgets, self._slot = None, 0, [], 0
 
         self._build_ui()
         self._redraw_initial()
@@ -483,6 +579,7 @@ class PuzzleApp:
         self._build_board_panel(sidebar)
         self._build_control_panel(sidebar)
         self._build_path_panel(self.root)
+        self._build_tree_panel(self.root)
 
         self.status_var = tk.StringVar()
         ttk.Label(self.root, textvariable=self.status_var, relief="sunken", anchor="w",
@@ -496,7 +593,8 @@ class PuzzleApp:
         boards.pack()
         size = board_px(BOARD_CELL)
 
-        ttk.Label(boards, text="Initial").grid(row=0, column=0)
+        self.initial_label = ttk.Label(boards, text="Initial")
+        self.initial_label.grid(row=0, column=0)
         ttk.Label(boards, text="Goal").grid(row=0, column=1)
         self.initial_canvas = tk.Canvas(boards, width=size, height=size, highlightthickness=0)
         self.initial_canvas.grid(row=1, column=0, padx=(0, 10), pady=4)
@@ -505,8 +603,10 @@ class PuzzleApp:
         goal_canvas.grid(row=1, column=1, pady=4)
         draw_board(goal_canvas, GOAL, BOARD_CELL)
 
-        ttk.Label(g1, text="Click a cell, then press 0-8 (0 = blank)\nA number already on the board is swapped",
-                  justify="left", foreground="#555555").pack(anchor="w", pady=(2, 6))
+        self.hint_label = ttk.Label(g1, text="Click a cell, then press 0-8 (0 = blank)\nA number already on the board is swapped",
+                                    justify="left", foreground="#555555")
+        self.hint_label.pack(anchor="w", pady=(2, 6))
+        self.beam_note = ttk.Label(g1, text="Starts from k random states", foreground="#555555")
         self.random_btn = ttk.Button(g1, text="Random", command=self._on_random)
         self.random_btn.pack(fill="x")
 
@@ -547,6 +647,14 @@ class PuzzleApp:
         self.alpha_box = ttk.Entry(self.sa_row, textvariable=self.alpha_var, width=6)
         self.alpha_box.pack(side="left", padx=(4, 0))
 
+        self.beam_row = ttk.Frame(g2)
+        ttk.Label(self.beam_row, text="k:").pack(side="left")
+        self.k_var = tk.StringVar(value=BEAM_DEFAULT_K)
+        self.k_box = ttk.Spinbox(self.beam_row, from_=1, to=BEAM_MAX_K, increment=1, width=12,
+                                 textvariable=self.k_var, validate="key",
+                                 validatecommand=(self.root.register(lambda v: v == "" or v.isdigit()), "%P"))
+        self.k_box.pack(side="left", padx=(8, 0), fill="x", expand=True)
+
         self.run_btn = ttk.Button(g2, text="Run", command=self._on_run)
         self.run_btn.pack(fill="x", pady=(8, 0))
         btns = ttk.Frame(g2)
@@ -562,10 +670,18 @@ class PuzzleApp:
         res.columnconfigure(1, weight=1)
         self.time_var, self.cost_var = tk.StringVar(), tk.StringVar()
         self.nodes_var, self.step_var = tk.StringVar(), tk.StringVar()
+        self.plan_var = tk.StringVar()
+        self.res_rows = []
         for r, (name, var) in enumerate((("Time:", self.time_var), ("Cost:", self.cost_var),
-                                         ("Nodes expanded:", self.nodes_var), ("Step:", self.step_var))):
-            ttk.Label(res, text=name).grid(row=r, column=0, sticky="w")
-            ttk.Label(res, textvariable=var, anchor="e").grid(row=r, column=1, sticky="e", padx=(12, 0))
+                                         ("Nodes expanded:", self.nodes_var), ("Step:", self.step_var),
+                                         ("Plan nodes:", self.plan_var))):
+            name_lbl = ttk.Label(res, text=name)
+            name_lbl.grid(row=r, column=0, sticky="w")
+            val_lbl = ttk.Label(res, textvariable=var, anchor="e")
+            val_lbl.grid(row=r, column=1, sticky="e", padx=(12, 0))
+            self.res_rows.append((name_lbl, val_lbl))
+        for w in self.res_rows[4]:
+            w.grid_remove()
 
     def _build_stage(self, parent):
         stage = ttk.Frame(parent, padding=8, relief="groove", borderwidth=2)
@@ -620,6 +736,128 @@ class PuzzleApp:
         self.empty_label = tk.Label(self.path_inner, bg=PANEL_BG, fg="#6b7280",
                                     text="No path yet. Press Run or Step")
 
+    def _build_tree_panel(self, parent):
+        self.tree_group = ttk.Frame(parent, padding=8, relief="groove", borderwidth=2)
+        self.tree_group.grid(row=0, column=1, sticky="nsew", padx=(0, 8), pady=(8, 0))
+        self.tree_group.rowconfigure(0, weight=1)
+        self.tree_group.columnconfigure(0, weight=1)
+
+        self.tree_canvas = tk.Canvas(self.tree_group, bg=PANEL_BG, highlightthickness=0,
+                                     yscrollincrement=20, xscrollincrement=20)
+        vsb = ttk.Scrollbar(self.tree_group, orient="vertical", command=self.tree_canvas.yview)
+        hsb = ttk.Scrollbar(self.tree_group, orient="horizontal", command=self.tree_canvas.xview)
+        self.tree_canvas.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        self.tree_canvas.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        hsb.grid(row=1, column=0, sticky="ew")
+        self.tree_group.grid_remove()
+
+    def _visible_kids(self, node, depth):
+        if node.collapsed or depth + 1 >= self.levels:
+            return []
+        return node.kids
+
+    def _layout(self, node, depth):
+        kids = self._visible_kids(node, depth)
+        if not kids:
+            node.x = TREE_PAD + self._slot * (CARD_W + TREE_HGAP) + CARD_W / 2
+            self._slot += 1
+        else:
+            for kid in kids:
+                self._layout(kid, depth + 1)
+            node.x = (kids[0].x + kids[-1].x) / 2
+        node.y = TREE_PAD + depth * (CARD_H + TREE_VGAP)
+
+    def _draw_edges(self, node, depth):
+        kids = self._visible_kids(node, depth)
+        if not kids:
+            return
+        cv = self.tree_canvas
+        y0 = node.y + CARD_H
+        ymid = y0 + TREE_VGAP / 2
+        cv.create_line(node.x, y0, node.x, ymid, fill=TREE_EDGE, width=2)
+        if len(kids) > 1:
+            cv.create_line(kids[0].x, ymid, kids[-1].x, ymid, fill=TREE_EDGE, width=2)
+            cv.create_text(node.x + 6, ymid - 2, text="AND", anchor="sw", fill="#6b7280", font=("Helvetica", 8, "bold"))
+        for kid in kids:
+            cv.create_line(kid.x, ymid, kid.x, kid.y, fill=TREE_EDGE, width=2)
+            self._draw_edges(kid, depth + 1)
+
+    def _make_tree_card(self, node, depth, kids):
+        goal = node.action is None
+        card = tk.Frame(self.tree_canvas, bg="white", width=CARD_W, height=CARD_H,
+                        highlightthickness=2, highlightbackground=TREE_GOAL if goal else CARD_BORDER)
+        card.pack_propagate(False)
+        px = board_px(CARD_CELL)
+        cv = tk.Canvas(card, width=px, height=px, bg="white", highlightthickness=0)
+        cv.pack(pady=(6, 2))
+        draw_board(cv, node.state, CARD_CELL)
+        caption = "Goal" if goal else MOVE_LABEL[node.action]
+        if depth == 0:
+            caption = f"Start · {caption}"
+        if node.kids:
+            caption += " ▾" if kids else (" ▸" if node.collapsed else " …")
+        lbl = tk.Label(card, text=caption, bg="white", font=("Helvetica", 9))
+        lbl.pack()
+        for w in (card, cv, lbl):
+            w.bind("<Button-1>", lambda e, n=node, d=depth: self._toggle(n, d))
+        return card
+
+    def _draw_nodes(self, node, depth):
+        kids = self._visible_kids(node, depth)
+        card = self._make_tree_card(node, depth, kids)
+        self.tree_widgets.append(card)
+        self.tree_canvas.create_window(node.x, node.y, window=card, anchor="n", width=CARD_W, height=CARD_H)
+        for kid in kids:
+            self._draw_nodes(kid, depth + 1)
+
+    def _draw_tree(self):
+        self.tree_canvas.delete("all")
+        for w in self.tree_widgets:
+            w.destroy()
+        self.tree_widgets = []
+        if self.plan_root is None:
+            self.tree_canvas.create_text(10, 10, anchor="nw", fill="#6b7280", text="No plan yet. Press Run or Step")
+            self.tree_canvas.configure(scrollregion=(0, 0, 0, 0))
+            return
+        self._slot = 0
+        self._layout(self.plan_root, 0)
+        self._draw_edges(self.plan_root, 0)
+        self._draw_nodes(self.plan_root, 0)
+        x0, y0, x1, y1 = self.tree_canvas.bbox("all")
+        self.tree_canvas.configure(scrollregion=(0, 0, x1 + TREE_PAD, y1 + TREE_PAD))
+
+    def _toggle(self, node, depth):
+        if node.kids and depth + 1 < self.levels:
+            node.collapsed = not node.collapsed
+            self._draw_tree()
+
+    def _load_plan(self, plan, elapsed, nodes_expanded, step_mode):
+        self.reset()
+        self.plan_root = build_plan_tree(tuple(self.initial), plan)
+        self.time_var.set(f"{elapsed * 1000:.2f} ms")
+        self.nodes_var.set(nodes_expanded)
+        self.plan_var.set(count_plan_nodes(self.plan_root))
+        self.levels = 2 if step_mode else plan_height(self.plan_root) + 1
+        self._draw_tree()
+
+    def _expand_level(self):
+        if self.busy:
+            return
+        if self.plan_root is None:
+            return self._start_search(step_mode=True)
+        if self.levels < plan_height(self.plan_root) + 1:
+            self.levels += 1
+            self._draw_tree()
+
+    def _run_plan(self):
+        if self.busy:
+            return
+        if self.plan_root is None:
+            return self._start_search(step_mode=False)
+        self.levels = plan_height(self.plan_root) + 1
+        self._draw_tree()
+
     def _redraw_initial(self):
         draw_board(self.initial_canvas, self.initial, BOARD_CELL, selected=self.selected)
 
@@ -656,12 +894,45 @@ class PuzzleApp:
         self.limit_row.pack_forget()
         self.heur_row.pack_forget()
         self.sa_row.pack_forget()
+        self.beam_row.pack_forget()
         if algo == "DLS":
             self.limit_row.pack(fill="x", pady=(6, 0), before=self.run_btn)
-        elif algo in ("GBFS", "A*", "RBFS", "Hill climbing", "Simulated annealing"):
+        elif algo in ("GBFS", "A*", "RBFS", "Hill climbing", "Simulated annealing", "Local beam"):
             self.heur_row.pack(fill="x", pady=(6, 0), before=self.run_btn)
             if algo == "Simulated annealing":
                 self.sa_row.pack(fill="x", pady=(6, 0), before=self.run_btn)
+            elif algo == "Local beam":
+                self.beam_row.pack(fill="x", pady=(6, 0), before=self.run_btn)
+
+        if algo == "Local beam":
+            self.selected = None
+            self._redraw_initial()
+            self.initial_label.grid_remove()
+            self.initial_canvas.grid_remove()
+            self.hint_label.pack_forget()
+            self.random_btn.pack_forget()
+            self.beam_note.pack(pady=(2, 6))
+        else:
+            self.beam_note.pack_forget()
+            self.initial_label.grid()
+            self.initial_canvas.grid()
+            self.hint_label.pack(anchor="w", pady=(2, 6))
+            self.random_btn.pack(fill="x")
+
+        tree_mode = algo == "AND-OR"
+        if tree_mode:
+            self.path_group.grid_remove()
+            self.tree_group.grid()
+        else:
+            self.tree_group.grid_remove()
+            self.path_group.grid()
+        for i, rows in enumerate(self.res_rows):
+            show = i in (0, 2, 4) if tree_mode else i != 4
+            for w in rows:
+                if show:
+                    w.grid()
+                else:
+                    w.grid_remove()
         self.reset()
 
     def set_busy(self, busy):
@@ -674,13 +945,14 @@ class PuzzleApp:
         self.heur_box.configure(state="disabled" if busy else "readonly")
         self.t0_box.configure(state="disabled" if busy else "normal")
         self.alpha_box.configure(state="disabled" if busy else "normal")
+        self.k_box.configure(state="disabled" if busy else "normal")
 
     def _start_search(self, step_mode):
         start = tuple(self.initial)
-        if not is_solvable(start):
+        algo = self.algo_box.get()
+        if algo != "Local beam" and not is_solvable(start):
             self.set_status("This initial state is unsolvable (wrong parity). Change it or press Random")
             return
-        algo = self.algo_box.get()
         limit = None
         if algo == "DLS":
             try:
@@ -702,13 +974,22 @@ class PuzzleApp:
                 self.set_status("Initial temperature must be > 0 and alpha must be in (0, 1)")
                 return
             sa = (t_0, alpha)
+        k = None
+        if algo == "Local beam":
+            try:
+                k = int(self.k_var.get())
+            except ValueError:
+                self.set_status("k must be an integer >= 1")
+                return
+            k = max(1, min(k, BEAM_MAX_K))
+            self.k_var.set(str(k))
         self._limit = limit
         self.set_busy(True)
         self.set_status(f"{algo} is running...")
-        threading.Thread(target=self._worker, args=(start, step_mode, algo, limit, self.heur_box.get(), sa), daemon=True).start()
+        threading.Thread(target=self._worker, args=(start, step_mode, algo, limit, self.heur_box.get(), sa, k), daemon=True).start()
         self.root.after(50, self._poll_result)
 
-    def _worker(self, start, step_mode, algo, limit=None, heur=None, sa=None):
+    def _worker(self, start, step_mode, algo, limit=None, heur=None, sa=None, k=None):
         try:
             problem = Problem(start, lambda s: s == GOAL, make_actions, make_result, make_step_cost)
             t0 = time.perf_counter()
@@ -724,6 +1005,11 @@ class PuzzleApp:
                 node, expanded = hill_climbing(problem, HEURISTICS[heur])
             elif algo == "Simulated annealing":
                 node, expanded = simulated_annealing(problem, HEURISTICS[heur], *sa)
+            elif algo == "Local beam":
+                node, expanded = local_beam_search(problem, HEURISTICS[heur], k)
+            elif algo == "AND-OR":
+                problem = Problem(start, lambda s: s == GOAL, make_actions, make_results, make_step_cost)
+                node, expanded = and_or_search(problem)
             else:
                 node, expanded = SEARCHERS[algo](problem)
             elapsed = time.perf_counter() - t0
@@ -742,24 +1028,39 @@ class PuzzleApp:
             self.set_status(f"Search failed: {msg[1]}")
             return
         _, node, elapsed, expanded, step_mode, algo = msg
+        if algo == "AND-OR":
+            if node == FAILURE:
+                self.set_status(f"No plan found within depth {AND_OR_MAX_DEPTH}")
+                return
+            self._load_plan(node, elapsed, expanded, step_mode)
+            return
         if node == "cutoff":
             self.set_status(f"No solution within depth limit {self._limit}. Try a larger limit")
             return
         if node is None:
-            self.set_status("No solution found")
+            if algo == "Local beam":
+                self.set_status(f"No goal reached within {BEAM_MAX_ITER} iterations")
+            else:
+                self.set_status("No solution found")
             return
         states = solution_states(node)
         moves = [None] + solution_actions(node)
         self._load_result(states, moves, node.path_cost, algo, elapsed, expanded, step_mode)
         if algo == "Hill climbing" and node.state != GOAL:
-            self.set_status(f"Stuck at local maximum")
+            h = HEURISTICS[self.heur_box.get()](node)
+            self.set_status(f"Stuck at local maximum (h = {h})")
         elif algo == "Simulated annealing" and node.state != GOAL:
-            self.set_status(f"Cooled down (T = 0) at a non-goal state")
+            h = HEURISTICS[self.heur_box.get()](node)
+            self.set_status(f"Cooled down (T = 0) at a non-goal state (h = {h})")
+        elif algo == "Local beam":
+            self.set_status(f"Path starts from a random state (1 of {self.k_var.get()})")
 
     def _ms(self):
         return int(self.speed.get())
 
     def _on_run(self):
+        if self.algo_box.get() == "AND-OR":
+            return self._run_plan()
         if self.playing:
             return self._pause()
         if not self.path_states:
@@ -769,6 +1070,8 @@ class PuzzleApp:
         self._play()
 
     def _on_step(self):
+        if self.algo_box.get() == "AND-OR":
+            return self._expand_level()
         self._step(+1)
 
     def _play(self):
@@ -821,7 +1124,7 @@ class PuzzleApp:
     def reset(self):
         self._pause()
         self.pos = 0
-        self.board.set_state(tuple(self.initial))
+        self.board.set_state((0,) * 9 if self.algo_box.get() == "Local beam" else tuple(self.initial))
         self.move_var.set("")
         self.skip_btn.pack_forget()
         for card in self.cards.values():
@@ -829,8 +1132,10 @@ class PuzzleApp:
         self.cards, self.path_states, self.path_moves = {}, [], []
         self.shown, self.current, self.page, self._lo = 0, None, 0, 0
         self._update_pager()
-        for var in (self.time_var, self.cost_var, self.nodes_var, self.step_var):
+        for var in (self.time_var, self.cost_var, self.nodes_var, self.step_var, self.plan_var):
             var.set("-")
+        self.plan_root, self.levels = None, 0
+        self._draw_tree()
         self.empty_label.grid(row=0, column=0, padx=6, pady=6, sticky="nw")
         self.path_canvas.yview_moveto(0)
         self.set_status("")
@@ -963,7 +1268,13 @@ class PuzzleApp:
             widget = self.root.winfo_containing(event.x_root, event.y_root)
         except KeyError:
             return
-        if widget is None or not str(widget).startswith(str(self.path_group)):
+        if widget is None:
+            return
+        if str(widget).startswith(str(self.path_group)):
+            canvas = self.path_canvas
+        elif str(widget).startswith(str(self.tree_group)):
+            canvas = self.tree_canvas
+        else:
             return
         if event.num == 4:
             delta = -1
@@ -973,7 +1284,7 @@ class PuzzleApp:
             delta = -event.delta
         else:
             delta = -int(event.delta / 120)
-        self.path_canvas.yview_scroll(delta, "units")
+        canvas.yview_scroll(delta, "units")
 
 if __name__ == "__main__":
     app_root = tk.Tk()
