@@ -1,4 +1,5 @@
 import itertools
+import math
 import queue
 import random
 import sys
@@ -32,6 +33,7 @@ class Node:
         self.parent = parent
         self.action = action
         self.path_cost = path_cost
+        self.f = 0
 
 class Problem:
     def __init__(self, initial_state, goal_condition, actions, result, step_cost):
@@ -243,6 +245,83 @@ def astar(problem, h):
                     frontier.insert(child)
     return None, expanded
 
+def rbfs(problem, h):
+    expanded = [0]
+
+    def rbfs_recursive(node, f_limit):
+        if problem.is_goal(node.state):
+            return node, node.f
+
+        successors = [child_node(problem, node, action) for action in problem.actions(node.state)]
+        expanded[0] += 1
+        if not successors:
+            return None, float("inf")
+
+        for child in successors:
+            child.f = max(child.path_cost + h(child), node.f)
+
+        while True:
+            successors.sort(key=lambda n: n.f)
+            best = successors[0]
+            if best.f > f_limit:
+                return None, best.f
+            alternative = successors[1].f if len(successors) > 1 else float("inf")
+            result, best.f = rbfs_recursive(best, min(f_limit, alternative))
+
+            if result is not None:
+                return result, best.f
+
+    root = Node(problem.initial_state)
+    root.f = h(root)
+    result, _ = rbfs_recursive(root, float("inf"))
+    return result, expanded[0]
+
+def hill_climbing(problem, h):
+    def value(node):
+        return -h(node)
+
+    current = Node(problem.initial_state)
+    expanded = 0
+    while True:
+        expanded += 1
+        successors = [child_node(problem, current, action) for action in problem.actions(current.state)]
+        neighbor = max(successors, key=value)
+
+        if value(neighbor) <= value(current):
+            return current, expanded
+
+        current = neighbor
+
+def schedule(t, T_0, alpha):
+    T = T_0 * alpha ** (t - 1)
+    if T < SA_T_MIN:
+        return 0
+    return T
+
+def simulated_annealing(problem, h, T_0, alpha):
+    def value(node):
+        return -h(node)
+
+    current = Node(problem.initial_state)
+    expanded = 0
+    for t in itertools.count(1):
+        T = schedule(t, T_0, alpha)
+
+        if T == 0:
+            return current, expanded
+
+        expanded += 1
+        next_node = child_node(problem, current, random.choice(problem.actions(current.state)))
+        delta = value(next_node) - value(current)
+
+        if delta > 0:
+            current = next_node
+        else:
+            p = math.exp(delta / T)
+            r = random.uniform(0, 1)
+            if r < p:
+                current = next_node
+
 def dls(problem, limit):
     expanded = [0]
     def recursive_dls(node, limit):
@@ -276,8 +355,12 @@ def ids(problem):
         if result != "cutoff":
             return result, total_expanded
 
-SEARCHERS = {"BFS": bfs, "DFS": dfs, "UCS": ucs, "DLS": dls, "IDS": ids, "GBFS": gbfs, "A*": astar}
+SEARCHERS = {"BFS": bfs, "DFS": dfs, "UCS": ucs, "DLS": dls, "IDS": ids, "GBFS": gbfs, "A*": astar, "RBFS": rbfs, "Hill climbing": hill_climbing,
+             "Simulated annealing": simulated_annealing}
 DLS_MAX_LIMIT = 50
+SA_T_MIN = 0.01
+SA_DEFAULT_T0 = "3"
+SA_DEFAULT_ALPHA = "0.9"
 PAD = 2
 TILE_COLOR = "#3b82f6"
 BLANK_COLOR = "#e5e7eb"
@@ -454,6 +537,16 @@ class PuzzleApp:
         self.heur_box.pack(side="left", padx=(8, 0), fill="x", expand=True)
         self.heur_box.bind("<<ComboboxSelected>>", lambda e: self.reset())
 
+        self.sa_row = ttk.Frame(g2)
+        ttk.Label(self.sa_row, text="Initial T:").pack(side="left")
+        self.t0_var = tk.StringVar(value=SA_DEFAULT_T0)
+        self.t0_box = ttk.Entry(self.sa_row, textvariable=self.t0_var, width=6)
+        self.t0_box.pack(side="left", padx=(4, 10))
+        ttk.Label(self.sa_row, text="Alpha:").pack(side="left")
+        self.alpha_var = tk.StringVar(value=SA_DEFAULT_ALPHA)
+        self.alpha_box = ttk.Entry(self.sa_row, textvariable=self.alpha_var, width=6)
+        self.alpha_box.pack(side="left", padx=(4, 0))
+
         self.run_btn = ttk.Button(g2, text="Run", command=self._on_run)
         self.run_btn.pack(fill="x", pady=(8, 0))
         btns = ttk.Frame(g2)
@@ -562,10 +655,13 @@ class PuzzleApp:
         algo = self.algo_box.get()
         self.limit_row.pack_forget()
         self.heur_row.pack_forget()
+        self.sa_row.pack_forget()
         if algo == "DLS":
             self.limit_row.pack(fill="x", pady=(6, 0), before=self.run_btn)
-        elif algo in ("GBFS", "A*"):
+        elif algo in ("GBFS", "A*", "RBFS", "Hill climbing", "Simulated annealing"):
             self.heur_row.pack(fill="x", pady=(6, 0), before=self.run_btn)
+            if algo == "Simulated annealing":
+                self.sa_row.pack(fill="x", pady=(6, 0), before=self.run_btn)
         self.reset()
 
     def set_busy(self, busy):
@@ -576,6 +672,8 @@ class PuzzleApp:
         self.algo_box.configure(state="disabled" if busy else "readonly")
         self.limit_box.configure(state="disabled" if busy else "normal")
         self.heur_box.configure(state="disabled" if busy else "readonly")
+        self.t0_box.configure(state="disabled" if busy else "normal")
+        self.alpha_box.configure(state="disabled" if busy else "normal")
 
     def _start_search(self, step_mode):
         start = tuple(self.initial)
@@ -592,13 +690,25 @@ class PuzzleApp:
                 return
             limit = max(0, min(limit, DLS_MAX_LIMIT))
             self.limit_var.set(str(limit))
+        sa = None
+        if algo == "Simulated annealing":
+            try:
+                t_0 = float(self.t0_var.get().replace(",", "."))
+                alpha = float(self.alpha_var.get().replace(",", "."))
+            except ValueError:
+                self.set_status("Initial temperature and alpha must be numbers")
+                return
+            if not (0 < t_0 < math.inf and 0 < alpha < 1):
+                self.set_status("Initial temperature must be > 0 and alpha must be in (0, 1)")
+                return
+            sa = (t_0, alpha)
         self._limit = limit
         self.set_busy(True)
         self.set_status(f"{algo} is running...")
-        threading.Thread(target=self._worker, args=(start, step_mode, algo, limit, self.heur_box.get()), daemon=True).start()
+        threading.Thread(target=self._worker, args=(start, step_mode, algo, limit, self.heur_box.get(), sa), daemon=True).start()
         self.root.after(50, self._poll_result)
 
-    def _worker(self, start, step_mode, algo, limit=None, heur=None):
+    def _worker(self, start, step_mode, algo, limit=None, heur=None, sa=None):
         try:
             problem = Problem(start, lambda s: s == GOAL, make_actions, make_result, make_step_cost)
             t0 = time.perf_counter()
@@ -608,6 +718,12 @@ class PuzzleApp:
                 node, expanded = gbfs(problem, HEURISTICS[heur])
             elif algo == "A*":
                 node, expanded = astar(problem, HEURISTICS[heur])
+            elif algo == "RBFS":
+                node, expanded = rbfs(problem, HEURISTICS[heur])
+            elif algo == "Hill climbing":
+                node, expanded = hill_climbing(problem, HEURISTICS[heur])
+            elif algo == "Simulated annealing":
+                node, expanded = simulated_annealing(problem, HEURISTICS[heur], *sa)
             else:
                 node, expanded = SEARCHERS[algo](problem)
             elapsed = time.perf_counter() - t0
@@ -635,6 +751,10 @@ class PuzzleApp:
         states = solution_states(node)
         moves = [None] + solution_actions(node)
         self._load_result(states, moves, node.path_cost, algo, elapsed, expanded, step_mode)
+        if algo == "Hill climbing" and node.state != GOAL:
+            self.set_status(f"Stuck at local maximum")
+        elif algo == "Simulated annealing" and node.state != GOAL:
+            self.set_status(f"Cooled down (T = 0) at a non-goal state")
 
     def _ms(self):
         return int(self.speed.get())
@@ -725,7 +845,7 @@ class PuzzleApp:
         self.path_states, self.path_moves = list(path_states), list(path_moves)
         cost = len(self.path_states) - 1
         self.time_var.set(f"{elapsed * 1000:.2f} ms")
-        self.cost_var.set(str(self.path_cost if self.algo_name in ("UCS", "A*") else cost))
+        self.cost_var.set(str(self.path_cost if self.algo_name in ("UCS", "A*", "RBFS") else cost))
         self.nodes_var.set(nodes_expanded)
         self.pos = 0
         self.board.set_state(self.path_states[0])
