@@ -42,6 +42,7 @@ class Problem:
         self.actions = actions
         self.result = result
         self.step_cost = step_cost
+        self.trace = []
 
     def is_goal(self, state):
         return self.goal_condition(state)
@@ -97,6 +98,124 @@ def solution_actions(node):
         node = node.parent
     actions.reverse()
     return actions
+
+def belief_from_pattern(pattern):
+    holes = [i for i, v in enumerate(pattern) if v is None]
+    missing = [v for v in range(9) if v not in pattern]
+    belief = []
+    for perm in itertools.permutations(missing):
+        state = list(pattern)
+        for i, v in zip(holes, perm):
+            state[i] = v
+        if is_solvable(state):
+            belief.append(tuple(state))
+    return frozenset(belief)
+
+def move_or_stay(state, action):
+    return make_result(state, action) if action in make_actions(state) else state
+
+def belief_actions(belief):
+    return ["Up", "Down", "Left", "Right"]
+
+def belief_result(belief, action):
+    return frozenset(move_or_stay(s, action) for s in belief)
+
+def belief_is_goal(belief):
+    return all(s == GOAL for s in belief)
+
+def can_reach_single_state(belief):
+    return len({s.index(0) for s in belief}) == len(belief)
+
+def solution(node):
+    return solution_states(node), [None] + solution_actions(node)
+
+def belief_pattern(belief):
+    cells = [{s[i] for s in belief} for i in range(9)]
+    return tuple(c.pop() if len(c) == 1 else None for c in cells)
+
+class Queue:
+    def __init__(self):
+        self.items, self.states = deque(), set()
+
+    def enqueue(self, node):
+        self.items.append(node)
+        self.states.add(node.state)
+
+    def dequeue(self):
+        node = self.items.popleft()
+        self.states.discard(node.state)
+        return node
+
+    def is_empty(self):
+        return not self.items
+
+    def __contains__(self, node):
+        return node.state in self.states
+
+class Stack:
+    def __init__(self):
+        self.items = []
+
+    def push(self, node):
+        self.items.append(node)
+
+    def pop(self):
+        return self.items.pop()
+
+    def is_empty(self):
+        return not self.items
+
+def partial_bfs(problem):
+    node = Node(problem.initial_state)
+    if problem.is_goal(node.state):
+        return solution(node), 0
+    frontier = Queue()
+    frontier.enqueue(node)
+    explored = set()
+    while not frontier.is_empty():
+        if len(explored) >= PARTIAL_MAX_NODES:
+            return "cutoff", len(explored)
+        node = frontier.dequeue()
+        explored.add(node.state)
+        problem.trace.append(node)
+        for action in problem.actions(node.state):
+            child = child_node(problem, node, action)
+            if child.state not in explored and child not in frontier:
+                if problem.is_goal(child.state):
+                    return solution(child), len(explored)
+                frontier.enqueue(child)
+    return "failure", len(explored)
+
+def partial_dfs(problem):
+    frontier = Stack()
+    frontier.push(Node(problem.initial_state))
+    explored = set()
+    expanded = 0
+    while not frontier.is_empty():
+        if expanded >= PARTIAL_MAX_NODES:
+            return "cutoff", expanded
+        node = frontier.pop()
+        if problem.is_goal(node.state):
+            return solution(node), expanded
+        explored.add(node.state)
+        expanded += 1
+        problem.trace.append(node)
+        for action in problem.actions(node.state):
+            child = child_node(problem, node, action)
+            if child.state not in explored:
+                frontier.push(child)
+    return "failure", expanded
+
+PARTIAL_SEARCHERS = {"BFS": partial_bfs, "DFS": partial_dfs}
+PARTIAL_MAX_NODES = 200000
+MODES = ("Fully observable", "Partially observable", "Sensorless")
+FULL, PARTIAL, SENSORLESS = MODES
+DEFAULT_PARTIAL = (None, 2, 3, None, 5, 6, None, None, None)
+UNKNOWN_COLOR = "#9ca3af"
+BLOCKED_BORDER = "#6b7280"
+HINT_FULL = "Click a cell, then press 0-8 (0 = blank)\nA number already on the board is swapped"
+HINT_PARTIAL = ("Click a cell, then press 0-8 (0 = blank)\n"
+                "A number already on the board moves here\nPress Delete to make the cell ?")
 
 class PlanNode:
     def __init__(self, state, action=None, kids=None):
@@ -481,10 +600,10 @@ def draw_board(canvas, state, cell, tile_color=TILE_COLOR, selected=None):
         r, c = divmod(i, 3)
         x0, y0 = PAD + c * cell, PAD + r * cell
         x1, y1 = x0 + cell, y0 + cell
-        canvas.create_rectangle(x0, y0, x1, y1, fill=BLANK_COLOR if value == 0 else tile_color,
+        canvas.create_rectangle(x0, y0, x1, y1, fill=UNKNOWN_COLOR if value is None else BLANK_COLOR if value == 0 else tile_color,
                                 outline="white", width=2)
         if value != 0:
-            canvas.create_text((x0 + x1) / 2, (y0 + y1) / 2, text=str(value), fill="white", font=font)
+            canvas.create_text((x0 + x1) / 2, (y0 + y1) / 2, text="?" if value is None else str(value), fill="white", font=font)
     if selected is not None:
         r, c = divmod(selected, 3)
         x0, y0 = PAD + c * cell + 2, PAD + r * cell + 2
@@ -546,6 +665,8 @@ class PuzzleApp:
         root.minsize(900, 700)
 
         self.initial = list(DEFAULT_INITIAL)
+        self.partial = list(DEFAULT_PARTIAL)
+        self.card_w = CARD_W
         self.selected = None
         self.busy = False
         self._results = queue.Queue()
@@ -603,7 +724,7 @@ class PuzzleApp:
         goal_canvas.grid(row=1, column=1, pady=4)
         draw_board(goal_canvas, GOAL, BOARD_CELL)
 
-        self.hint_label = ttk.Label(g1, text="Click a cell, then press 0-8 (0 = blank)\nA number already on the board is swapped",
+        self.hint_label = ttk.Label(g1, text=HINT_FULL,
                                     justify="left", foreground="#555555")
         self.hint_label.pack(anchor="w", pady=(2, 6))
         self.beam_note = ttk.Label(g1, text="Starts from k random states", foreground="#555555")
@@ -613,6 +734,14 @@ class PuzzleApp:
     def _build_control_panel(self, parent):
         g2 = ttk.Frame(parent, padding=8, relief="groove", borderwidth=2)
         g2.pack(fill="x", pady=(8, 0))
+
+        mode_row = ttk.Frame(g2)
+        mode_row.pack(fill="x", pady=(0, 6))
+        ttk.Label(mode_row, text="Mode:").pack(side="left")
+        self.mode_box = ttk.Combobox(mode_row, values=MODES, state="readonly", width=19)
+        self.mode_box.current(0)
+        self.mode_box.pack(side="left", padx=(8, 0), fill="x", expand=True)
+        self.mode_box.bind("<<ComboboxSelected>>", self._on_mode_change)
 
         row = ttk.Frame(g2)
         row.pack(fill="x")
@@ -858,18 +987,51 @@ class PuzzleApp:
         self.levels = plan_height(self.plan_root) + 1
         self._draw_tree()
 
+    def _mode(self):
+        return self.mode_box.get()
+
+    def _pattern(self):
+        return self.partial if self._mode() == PARTIAL else [None] * 9
+
+    def _on_mode_change(self, _event=None):
+        mode = self._mode()
+        self.selected = None
+        self.algo_box.configure(values=tuple(SEARCHERS) if mode == FULL else tuple(PARTIAL_SEARCHERS))
+        self.algo_box.current(0)
+        self.hint_label.configure(text={FULL: HINT_FULL, PARTIAL: HINT_PARTIAL}.get(mode, ""))
+        self._on_algo_change()
+        self._redraw_initial()
+
     def _redraw_initial(self):
-        draw_board(self.initial_canvas, self.initial, BOARD_CELL, selected=self.selected)
+        cells = self.initial if self._mode() == FULL else self._pattern()
+        draw_board(self.initial_canvas, cells, BOARD_CELL, selected=self.selected)
 
     def _on_board_click(self, event):
-        if self.busy:
+        if self.busy or self._mode() == SENSORLESS:
             return
         c, r = (event.x - PAD) // BOARD_CELL, (event.y - PAD) // BOARD_CELL
         if 0 <= r < 3 and 0 <= c < 3:
             self.selected = r * 3 + c
             self._redraw_initial()
 
+    def _on_partial_key(self, event):
+        if event.keysym == "Delete":
+            value = None
+        elif event.char and event.char in "012345678":
+            value = int(event.char)
+            if value in self.partial:
+                self.partial[self.partial.index(value)] = None
+        else:
+            return
+        self.partial[self.selected] = value
+        self._redraw_initial()
+        self.reset()
+
     def _on_key(self, event):
+        if self._mode() == PARTIAL:
+            if not self.busy and self.selected is not None:
+                self._on_partial_key(event)
+            return
         if self.busy or self.selected is None or not event.char or event.char not in "012345678":
             return
         value = int(event.char)
@@ -916,8 +1078,14 @@ class PuzzleApp:
             self.beam_note.pack_forget()
             self.initial_label.grid()
             self.initial_canvas.grid()
-            self.hint_label.pack(anchor="w", pady=(2, 6))
-            self.random_btn.pack(fill="x")
+            if self._mode() == SENSORLESS:
+                self.hint_label.pack_forget()
+            else:
+                self.hint_label.pack(anchor="w", pady=(2, 6))
+            if self._mode() == FULL:
+                self.random_btn.pack(fill="x")
+            else:
+                self.random_btn.pack_forget()
 
         tree_mode = algo == "AND-OR"
         if tree_mode:
@@ -941,13 +1109,61 @@ class PuzzleApp:
         for w in (self.random_btn, self.run_btn, self.step_btn, self.reset_btn):
             w.configure(state=state)
         self.algo_box.configure(state="disabled" if busy else "readonly")
+        self.mode_box.configure(state="disabled" if busy else "readonly")
         self.limit_box.configure(state="disabled" if busy else "normal")
         self.heur_box.configure(state="disabled" if busy else "readonly")
         self.t0_box.configure(state="disabled" if busy else "normal")
         self.alpha_box.configure(state="disabled" if busy else "normal")
         self.k_box.configure(state="disabled" if busy else "normal")
 
+    def _start_partial(self, step_mode):
+        algo = self.algo_box.get()
+        belief = belief_from_pattern(self.partial)
+        if not belief:
+            self.set_status("No solvable state matches this initial board")
+            return
+        if not can_reach_single_state(belief):
+            self.set_status(f"No solution: {len(belief)} states, some share a blank position and can never merge")
+            return
+        self.set_busy(True)
+        self.set_status(f"{algo} is running...")
+        threading.Thread(target=self._partial_worker, args=(belief, step_mode, algo), daemon=True).start()
+        self.root.after(50, self._poll_result)
+
+    def _partial_worker(self, belief, step_mode, algo):
+        try:
+            problem = Problem(belief, belief_is_goal, belief_actions, belief_result, lambda s, a: 1)
+            t0 = time.perf_counter()
+            result, expanded = PARTIAL_SEARCHERS[algo](problem)
+            elapsed = time.perf_counter() - t0
+            self._results.put(("partial", result, elapsed, expanded, step_mode, algo))
+        except Exception as exc:
+            self._results.put(("error", exc))
+
+    def _start_sensorless(self, step_mode):
+        self.set_busy(True)
+        self.set_status(f"{self.algo_box.get()} is running...")
+        threading.Thread(target=self._sensorless_worker, args=(step_mode, self.algo_box.get()), daemon=True).start()
+        self.root.after(50, self._poll_result)
+
+    def _sensorless_worker(self, step_mode, algo):
+        try:
+            belief = belief_from_pattern([None] * 9)
+            problem = Problem(belief, belief_is_goal, belief_actions, belief_result, lambda s, a: 1)
+            t0 = time.perf_counter()
+            result, expanded = PARTIAL_SEARCHERS[algo](problem)
+            elapsed = time.perf_counter() - t0
+            cards = [(belief_pattern(n.state), len(n.state), len(solution_actions(n))) for n in problem.trace]
+            moves = [n.action for n in problem.trace]
+            self._results.put(("sensorless", (cards, moves, result), elapsed, expanded, step_mode, algo))
+        except Exception as exc:
+            self._results.put(("error", exc))
+
     def _start_search(self, step_mode):
+        if self._mode() == PARTIAL:
+            return self._start_partial(step_mode)
+        if self._mode() == SENSORLESS:
+            return self._start_sensorless(step_mode)
         start = tuple(self.initial)
         algo = self.algo_box.get()
         if algo != "Local beam" and not is_solvable(start):
@@ -1028,6 +1244,22 @@ class PuzzleApp:
             self.set_status(f"Search failed: {msg[1]}")
             return
         _, node, elapsed, expanded, step_mode, algo = msg
+        if msg[0] == "sensorless":
+            cards, moves, result = node
+            self._load_result(cards, moves, 0, algo, elapsed, expanded, step_mode)
+            self.cost_var.set("-")
+            outcome = "stopped at the node limit" if result == "cutoff" else "no solution"
+            self.set_status(f"{algo}: {outcome}. Cards show the expanded nodes in search order (not a path)")
+            return
+        if msg[0] == "partial":
+            if node == "cutoff":
+                self.set_status(f"Stopped at the limit of {PARTIAL_MAX_NODES} nodes (not proven unsolvable)")
+            elif node == "failure":
+                self.set_status("No solution found")
+            else:
+                states, moves = node
+                self._load_result(states, moves, len(states) - 1, algo, elapsed, expanded, step_mode)
+            return
         if algo == "AND-OR":
             if node == FAILURE:
                 self.set_status(f"No plan found within depth {AND_OR_MAX_DEPTH}")
@@ -1102,7 +1334,8 @@ class PuzzleApp:
         nxt = self.pos + d
         if 0 <= nxt < len(self.path_states):
             self.pos = nxt
-            self.board.slide(self.path_states[nxt], self._ms())
+            if self._mode() == FULL:
+                self.board.slide(self.path_states[nxt], self._ms())
             self._show_upto(nxt, focus=True)
 
     def _skip(self):
@@ -1118,13 +1351,19 @@ class PuzzleApp:
     def _jump(self, i):
         self._pause()
         self.pos = i
-        self.board.set_state(self.path_states[i])
+        if self._mode() == FULL:
+            self.board.set_state(self.path_states[i])
         self._show_upto(i, focus=True)
 
     def reset(self):
         self._pause()
         self.pos = 0
-        self.board.set_state((0,) * 9 if self.algo_box.get() == "Local beam" else tuple(self.initial))
+        if self._mode() == FULL:
+            self.board.set_state((0,) * 9 if self.algo_box.get() == "Local beam" else tuple(self.initial))
+        else:
+            self.board.set_state((0,) * 9)
+            draw_board(self.board.cv, self._pattern(), self.board.cell)
+        self._set_card_width(CARD_W)
         self.move_var.set("")
         self.skip_btn.pack_forget()
         for card in self.cards.values():
@@ -1153,7 +1392,13 @@ class PuzzleApp:
         self.cost_var.set(str(self.path_cost if self.algo_name in ("UCS", "A*", "RBFS") else cost))
         self.nodes_var.set(nodes_expanded)
         self.pos = 0
-        self.board.set_state(self.path_states[0])
+        if self._mode() == FULL:
+            self.board.set_state(self.path_states[0])
+        elif self._mode() == SENSORLESS:
+            self._set_card_width(170)
+        else:
+            most = max(len(b) for b in self.path_states)
+            self._set_card_width(max(150, most * (board_px(CARD_CELL) + 8) + 12))
         self._show_upto(0, focus=True)
         if step_mode:
             self._step(+1)
@@ -1167,6 +1412,8 @@ class PuzzleApp:
         self._render_page(k // PAGE_SIZE if focus else self._last_page())
         total = len(self.path_states) - 1
         if focus:
+            if self._mode() == SENSORLESS:
+                draw_board(self.board.cv, self.path_states[k][0], self.board.cell)
             self._set_current(k)
             self.step_var.set(f"{k} / {total}")
             self.move_var.set("Start" if k == 0 else f"{MOVE_LABEL[self.path_moves[k]]}")
@@ -1175,7 +1422,58 @@ class PuzzleApp:
             self._set_current(None)
             self.step_var.set(f"{total} / {total}")
 
+    def _set_card_width(self, width):
+        if width != self.card_w:
+            self.card_w = width
+            self._relayout(self.path_canvas.winfo_width())
+
+    def _make_belief_card(self, i):
+        belief = self.path_states[i]
+        border = TREE_GOAL if belief_is_goal(belief) else CARD_BORDER
+        card = tk.Frame(self.path_inner, bg="white", width=self.card_w, height=CARD_H,
+                        highlightthickness=2, highlightbackground=border)
+        card.pack_propagate(False)
+        card.border = border
+        row = tk.Frame(card, bg="white")
+        row.pack(pady=(6, 2))
+        boards = []
+        px = board_px(CARD_CELL)
+        for state in sorted(belief):
+            blocked = i > 0 and state in self.path_states[i - 1] and self.path_moves[i] not in make_actions(state)
+            cv = tk.Canvas(row, width=px, height=px, bg="white", highlightthickness=2,
+                           highlightbackground=BLOCKED_BORDER if blocked else "white")
+            cv.pack(side="left", padx=2)
+            draw_board(cv, state, CARD_CELL)
+            boards.append(cv)
+        caption = "Start" if i == 0 else f"{i}. {MOVE_LABEL[self.path_moves[i]]}"
+        count = f"{len(belief)} state" + ("s" if len(belief) > 1 else "")
+        lbl = tk.Label(card, text=f"{caption} ({count})", bg="white", font=("Helvetica", 9))
+        lbl.pack()
+        for w in (card, row, lbl, *boards):
+            w.bind("<Button-1>", lambda e, i=i: self._jump(i))
+        return card
+
+    def _make_sensorless_card(self, i):
+        pattern, size, depth = self.path_states[i]
+        card = tk.Frame(self.path_inner, bg="white", width=self.card_w, height=CARD_H,
+                        highlightthickness=2, highlightbackground=CARD_BORDER)
+        card.pack_propagate(False)
+        px = board_px(CARD_CELL)
+        cv = tk.Canvas(card, width=px, height=px, bg="white", highlightthickness=0)
+        cv.pack(pady=(6, 2))
+        draw_board(cv, pattern, CARD_CELL)
+        caption = "Start" if i == 0 else f"Node {i}: {MOVE_LABEL[self.path_moves[i]]}"
+        lbl = tk.Label(card, text=f"{caption}\ndepth {depth} ({size} states)", bg="white", font=("Helvetica", 8))
+        lbl.pack()
+        for w in (card, cv, lbl):
+            w.bind("<Button-1>", lambda e, i=i: self._jump(i))
+        return card
+
     def _make_card(self, i):
+        if self._mode() == SENSORLESS:
+            return self._make_sensorless_card(i)
+        if self._mode() == PARTIAL:
+            return self._make_belief_card(i)
         card = tk.Frame(self.path_inner, bg="white", width=CARD_W, height=CARD_H,
                         highlightthickness=2, highlightbackground=CARD_BORDER)
         card.pack_propagate(False)
@@ -1197,7 +1495,7 @@ class PuzzleApp:
     def _set_current(self, k):
         old = self.cards.get(self.current)
         if old is not None:
-            old.configure(highlightbackground=CARD_BORDER)
+            old.configure(highlightbackground=getattr(old, "border", CARD_BORDER))
         self.current = k
         if k in self.cards:
             self.cards[k].configure(highlightbackground=CARD_CURRENT)
@@ -1255,7 +1553,10 @@ class PuzzleApp:
 
     def _on_path_resize(self, event):
         self.path_canvas.itemconfigure(self.inner_id, width=event.width)
-        cols = max(1, event.width // (CARD_W + 2 * GAP))
+        self._relayout(event.width)
+
+    def _relayout(self, width):
+        cols = max(1, width // (self.card_w + 2 * GAP))
         if cols != self._cols:
             for c in range(max(cols, self._cols) + 1):
                 self.path_inner.columnconfigure(c, weight=1 if c < cols else 0)
