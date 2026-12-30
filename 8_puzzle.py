@@ -558,9 +558,175 @@ def ids(problem):
         if result != "cutoff":
             return result, total_expanded
 
+class CSP:
+    def __init__(self):
+        self.variables = range(9)
+        self.domain = range(9)
+        self.events, self.rejected = [], {}
+        self.expanded = self.backtracks = 0
+        self.domains = {var: list(self.domain) for var in self.variables}
+
+    def reject(self, value, reason):
+        self.rejected.setdefault(reason, []).append(value)
+
+    def record(self, kind, assignment, var=None, value=None, note=""):
+        self.backtracks += kind == "remove"
+        pattern = tuple(assignment.get(v) for v in self.variables)
+        self.events.append((kind, var, value, pattern, self.rejected, note))
+        self.rejected = {}
+
+def select_unassigned_variable(assignment, csp):
+    return next(var for var in csp.variables if var not in assignment)
+
+def order_domain_values(var, assignment, csp):
+    return random.sample(csp.domains[var], len(csp.domains[var]))
+
+def is_consistent(var, value, assignment, csp):
+    if (value == 0) != (var == 8):
+        csp.reject(value, "blank cell")
+        return False
+    if value in assignment.values():
+        csp.reject(value, "used")
+        return False
+    if value == 0:
+        return True
+    r, c = divmod(var, 3)
+    if c > 0 and var - 1 in assignment and value != assignment[var - 1] + 1:
+        csp.reject(value, "row +1")
+        return False
+    if r > 0 and var - 3 in assignment and value != assignment[var - 3] + 3:
+        csp.reject(value, "column +3")
+        return False
+    return True
+
+def backtracking_search(csp):
+    return backtrack({}, csp)
+
+def backtrack(assignment, csp):
+    if len(assignment) == len(csp.variables):
+        return assignment
+    var = select_unassigned_variable(assignment, csp)
+    csp.expanded += 1
+    for value in order_domain_values(var, assignment, csp):
+        if is_consistent(var, value, assignment, csp):
+            assignment[var] = value
+            csp.record("assign", assignment, var, value)
+            result = backtrack(assignment, csp)
+            if result != FAILURE:
+                return result
+            del assignment[var]
+            csp.record("remove", assignment, var, value)
+    return FAILURE
+
+def forward_checking_search(csp):
+    return backtrack_fc({}, csp)
+
+def backtrack_fc(assignment, csp):
+    if len(assignment) == len(csp.variables):
+        return assignment
+    var = select_unassigned_variable(assignment, csp)
+    csp.expanded += 1
+    for value in order_domain_values(var, assignment, csp):
+        if is_consistent(var, value, assignment, csp):
+            assignment[var] = value
+            added = {}
+            inferences = inference(csp, var, value, assignment)
+            csp.record("assign", assignment, var, value, inference_note(csp, inferences))
+            if inferences != FAILURE:
+                add_inferences(csp, inferences)
+                added = inferences
+                result = backtrack_fc(assignment, csp)
+                if result != FAILURE:
+                    return result
+            del assignment[var]
+            remove_inferences(csp, added)
+            csp.record("remove", assignment, var, value)
+    return FAILURE
+
+def inference(csp, var, value, assignment):
+    inferences = {}
+    kept = csp.rejected
+    for other in csp.variables:
+        if other in assignment:
+            continue
+        csp.rejected = {}
+        removed = [v for v in csp.domains[other] if not is_consistent(other, v, {var: value}, csp)]
+        if len(removed) == len(csp.domains[other]):
+            csp.rejected = kept
+            csp.wiped = other
+            return FAILURE
+        inferences[other] = removed
+    csp.rejected = kept
+    return inferences
+
+def add_inferences(csp, inferences):
+    for var, values in inferences.items():
+        csp.domains[var] = [v for v in csp.domains[var] if v not in values]
+
+def remove_inferences(csp, inferences):
+    for var, values in inferences.items():
+        csp.domains[var] = sorted(csp.domains[var] + values)
+
+def inference_note(csp, inferences):
+    if inferences == FAILURE:
+        return f"FC: X{csp.wiped} has no value left"
+    forced = []
+    for var, removed in inferences.items():
+        left = [v for v in csp.domains[var] if v not in removed]
+        if len(left) == 1:
+            forced.append(f"X{var}={{{left[0]}}}")
+    return "FC: " + ", ".join(forced) if forced else ""
+
+def ac3_search(csp):
+    node_consistency(csp)
+    ac3(csp)
+    return backtracking_search(csp)
+
+def node_consistency(csp):
+    for var in csp.variables:
+        csp.domains[var] = [v for v in csp.domains[var] if (v == 0) == (var == 8)]
+
+def neighbors(csp, var):
+    return [other for other in csp.variables if other != var]
+
+def constraint(xi, x, xj, y):
+    if x == y:
+        return False
+    if x == 0 or y == 0:
+        return True
+    (a, va), (b, vb) = sorted([(xi, x), (xj, y)])
+    if b == a + 1 and a % 3 != 2:
+        return vb == va + 1
+    if b == a + 3:
+        return vb == va + 3
+    return True
+
+def ac3(csp):
+    queue = deque((xi, xj) for xi in csp.variables for xj in neighbors(csp, xi))
+    while queue:
+        xi, xj = queue.popleft()
+        if rm_inconsistent_values(csp, xi, xj):
+            left = csp.domains[xi]
+            pattern = {v: d[0] for v, d in csp.domains.items() if len(d) == 1}
+            csp.record("revise", pattern, xi, xj, f"D(X{xi}) = {{{', '.join(map(str, left))}}}")
+            for xk in neighbors(csp, xi):
+                queue.append((xk, xi))
+    return csp
+
+def rm_inconsistent_values(csp, xi, xj):
+    removed = False
+    for x in list(csp.domains[xi]):
+        if not any(constraint(xi, x, xj, y) for y in csp.domains[xj]):
+            csp.domains[xi].remove(x)
+            removed = True
+    return removed
+
 SEARCHERS = {"BFS": bfs, "DFS": dfs, "UCS": ucs, "DLS": dls, "IDS": ids, "GBFS": gbfs, "A*": astar, "RBFS": rbfs, "Hill climbing": hill_climbing,
              "Simulated annealing": simulated_annealing, "Local beam": local_beam_search,
-             "AND-OR": and_or_search}
+             "AND-OR": and_or_search, "Backtracking": backtracking_search,
+             "Forward checking": forward_checking_search,
+             "AC-3": ac3_search}
+CSP_ALGOS = ("Backtracking", "Forward checking", "AC-3")
 DLS_MAX_LIMIT = 50
 SA_T_MIN = 0.01
 SA_DEFAULT_T0 = "3"
@@ -586,6 +752,9 @@ PANEL_BG = "#f3f4f6"
 BOARD_CELL = 44
 CARD_CELL = 28
 CARD_W, CARD_H, GAP = 120, 130, 6
+TRACE_W, TRACE_H = 180, 208
+TRACE_COLORS = {"start": "#d1d5db", "assign": "#3b82f6", "revise": "#a855f7", "remove": "#ef4444"}
+CSP_NOTE = "Builds the goal board cell by cell\n(the initial state is not used)"
 PAGE_SIZE = 60
 
 SKIP_FROM = 31
@@ -681,6 +850,7 @@ class PuzzleApp:
         self._cols = 1
         self.playing, self.pos, self._job = False, 0, None
         self.plan_root, self.levels, self.tree_widgets, self._slot = None, 0, [], 0
+        self.events = []
 
         self._build_ui()
         self._redraw_initial()
@@ -727,7 +897,7 @@ class PuzzleApp:
         self.hint_label = ttk.Label(g1, text=HINT_FULL,
                                     justify="left", foreground="#555555")
         self.hint_label.pack(anchor="w", pady=(2, 6))
-        self.beam_note = ttk.Label(g1, text="Starts from k random states", foreground="#555555")
+        self.beam_note = ttk.Label(g1, foreground="#555555")
         self.random_btn = ttk.Button(g1, text="Random", command=self._on_random)
         self.random_btn.pack(fill="x")
 
@@ -800,17 +970,19 @@ class PuzzleApp:
         self.time_var, self.cost_var = tk.StringVar(), tk.StringVar()
         self.nodes_var, self.step_var = tk.StringVar(), tk.StringVar()
         self.plan_var = tk.StringVar()
+        self.backtracks_var = tk.StringVar()
         self.res_rows = []
         for r, (name, var) in enumerate((("Time:", self.time_var), ("Cost:", self.cost_var),
                                          ("Nodes expanded:", self.nodes_var), ("Step:", self.step_var),
-                                         ("Plan nodes:", self.plan_var))):
+                                         ("Plan nodes:", self.plan_var), ("Backtracks:", self.backtracks_var))):
             name_lbl = ttk.Label(res, text=name)
             name_lbl.grid(row=r, column=0, sticky="w")
             val_lbl = ttk.Label(res, textvariable=var, anchor="e")
             val_lbl.grid(row=r, column=1, sticky="e", padx=(12, 0))
             self.res_rows.append((name_lbl, val_lbl))
-        for w in self.res_rows[4]:
-            w.grid_remove()
+        for row in self.res_rows[4:]:
+            for w in row:
+                w.grid_remove()
 
     def _build_stage(self, parent):
         stage = ttk.Frame(parent, padding=8, relief="groove", borderwidth=2)
@@ -1066,7 +1238,8 @@ class PuzzleApp:
             elif algo == "Local beam":
                 self.beam_row.pack(fill="x", pady=(6, 0), before=self.run_btn)
 
-        if algo == "Local beam":
+        if algo == "Local beam" or algo in CSP_ALGOS:
+            self.beam_note.configure(text="Starts from k random states" if algo == "Local beam" else CSP_NOTE)
             self.selected = None
             self._redraw_initial()
             self.initial_label.grid_remove()
@@ -1095,7 +1268,7 @@ class PuzzleApp:
             self.tree_group.grid_remove()
             self.path_group.grid()
         for i, rows in enumerate(self.res_rows):
-            show = i in (0, 2, 4) if tree_mode else i != 4
+            show = i in ((0, 2, 4) if tree_mode else (0, 2, 3, 5) if algo in CSP_ALGOS else (0, 1, 2, 3))
             for w in rows:
                 if show:
                     w.grid()
@@ -1166,7 +1339,7 @@ class PuzzleApp:
             return self._start_sensorless(step_mode)
         start = tuple(self.initial)
         algo = self.algo_box.get()
-        if algo != "Local beam" and not is_solvable(start):
+        if algo != "Local beam" and algo not in CSP_ALGOS and not is_solvable(start):
             self.set_status("This initial state is unsolvable (wrong parity). Change it or press Random")
             return
         limit = None
@@ -1209,7 +1382,11 @@ class PuzzleApp:
         try:
             problem = Problem(start, lambda s: s == GOAL, make_actions, make_result, make_step_cost)
             t0 = time.perf_counter()
-            if algo == "DLS":
+            if algo in CSP_ALGOS:
+                node = CSP()
+                SEARCHERS[algo](node)
+                expanded = node.expanded
+            elif algo == "DLS":
                 node, expanded = dls(problem, limit)
             elif algo == "GBFS":
                 node, expanded = gbfs(problem, HEURISTICS[heur])
@@ -1260,6 +1437,9 @@ class PuzzleApp:
                 states, moves = node
                 self._load_result(states, moves, len(states) - 1, algo, elapsed, expanded, step_mode)
             return
+        if algo in CSP_ALGOS:
+            self._load_csp(node, elapsed, expanded, step_mode, algo)
+            return
         if algo == "AND-OR":
             if node == FAILURE:
                 self.set_status(f"No plan found within depth {AND_OR_MAX_DEPTH}")
@@ -1286,6 +1466,58 @@ class PuzzleApp:
             self.set_status(f"Cooled down (T = 0) at a non-goal state (h = {h})")
         elif algo == "Local beam":
             self.set_status(f"Path starts from a random state (1 of {self.k_var.get()})")
+
+    def _is_csp(self):
+        return self._mode() == FULL and self.algo_box.get() in CSP_ALGOS
+
+    def _load_csp(self, csp, elapsed, expanded, step_mode, algo):
+        events = [("start", None, None, (None,) * 9, {}, "")] + csp.events
+        patterns = [event[3] for event in events]
+        self._load_result(patterns, [None] * len(events), 0, algo, elapsed, expanded,
+                          step_mode, events=events)
+        self.backtracks_var.set(csp.backtracks)
+
+    def _event_caption(self, i):
+        kind, var, value = self.events[i][:3]
+        if kind == "start":
+            return "Start: assignment = {}"
+        if kind == "revise":
+            return f"AC-3: arc (X{var}, X{value})"
+        if kind == "assign":
+            return f"Assign X{var} = {value}"
+        return f"Backtrack: remove X{var} = {value}"
+
+    def _rejected_text(self, i):
+        rejected, note = self.events[i][4:]
+        if not rejected:
+            return note
+        previous = self.events[i - 1]
+        tried = previous[1] + 1 if previous[0] == "assign" else 0 if previous[0] in ("start", "revise") else previous[1]
+        lines = [f"✗ {reason}: {', '.join(map(str, values))}" for reason, values in rejected.items()]
+        return "\n".join([f"Rejected for X{tried}"] + lines + ([note] if note else []))
+
+    def _draw_event(self, canvas, i, cell):
+        draw_board(canvas, self.path_states[i], cell, selected=self.events[i][1])
+
+    def _make_csp_card(self, i):
+        solved = None not in self.path_states[i] and self.events[i][0] == "assign"
+        border = TREE_GOAL if solved else TRACE_COLORS[self.events[i][0]]
+        card = tk.Frame(self.path_inner, bg="white", width=self.card_w, height=TRACE_H,
+                        highlightthickness=2, highlightbackground=border)
+        card.pack_propagate(False)
+        card.border = border
+        px = board_px(CARD_CELL)
+        cv = tk.Canvas(card, width=px, height=px, bg="white", highlightthickness=0)
+        cv.pack(pady=(6, 2))
+        self._draw_event(cv, i, CARD_CELL)
+        lbl = tk.Label(card, text=self._event_caption(i), bg="white", font=("Helvetica", 8, "bold"))
+        lbl.pack()
+        info = tk.Label(card, text=self._rejected_text(i), bg="white", fg="#6b7280", font=("Helvetica", 8),
+                        wraplength=TRACE_W - 12)
+        info.pack()
+        for w in (card, cv, lbl, info):
+            w.bind("<Button-1>", lambda e, i=i: self._jump(i))
+        return card
 
     def _ms(self):
         return int(self.speed.get())
@@ -1334,7 +1566,7 @@ class PuzzleApp:
         nxt = self.pos + d
         if 0 <= nxt < len(self.path_states):
             self.pos = nxt
-            if self._mode() == FULL:
+            if self._mode() == FULL and not self._is_csp():
                 self.board.slide(self.path_states[nxt], self._ms())
             self._show_upto(nxt, focus=True)
 
@@ -1351,14 +1583,17 @@ class PuzzleApp:
     def _jump(self, i):
         self._pause()
         self.pos = i
-        if self._mode() == FULL:
+        if self._mode() == FULL and not self._is_csp():
             self.board.set_state(self.path_states[i])
         self._show_upto(i, focus=True)
 
     def reset(self):
         self._pause()
         self.pos = 0
-        if self._mode() == FULL:
+        if self._is_csp():
+            self.board.set_state((0,) * 9)
+            draw_board(self.board.cv, (None,) * 9, self.board.cell)
+        elif self._mode() == FULL:
             self.board.set_state((0,) * 9 if self.algo_box.get() == "Local beam" else tuple(self.initial))
         else:
             self.board.set_state((0,) * 9)
@@ -1371,9 +1606,9 @@ class PuzzleApp:
         self.cards, self.path_states, self.path_moves = {}, [], []
         self.shown, self.current, self.page, self._lo = 0, None, 0, 0
         self._update_pager()
-        for var in (self.time_var, self.cost_var, self.nodes_var, self.step_var, self.plan_var):
+        for var in (self.time_var, self.cost_var, self.nodes_var, self.step_var, self.plan_var, self.backtracks_var):
             var.set("-")
-        self.plan_root, self.levels = None, 0
+        self.plan_root, self.levels, self.events = None, 0, []
         self._draw_tree()
         self.empty_label.grid(row=0, column=0, padx=6, pady=6, sticky="nw")
         self.path_canvas.yview_moveto(0)
@@ -1382,8 +1617,9 @@ class PuzzleApp:
     def set_status(self, text):
         self.status_var.set(text)
 
-    def _load_result(self, path_states, path_moves, path_cost, algo, elapsed, nodes_expanded, step_mode):
+    def _load_result(self, path_states, path_moves, path_cost, algo, elapsed, nodes_expanded, step_mode, events=()):
         self.reset()
+        self.events = list(events)
         self.path_cost = path_cost
         self.algo_name = algo
         self.path_states, self.path_moves = list(path_states), list(path_moves)
@@ -1392,7 +1628,9 @@ class PuzzleApp:
         self.cost_var.set(str(self.path_cost if self.algo_name in ("UCS", "A*", "RBFS") else cost))
         self.nodes_var.set(nodes_expanded)
         self.pos = 0
-        if self._mode() == FULL:
+        if self._is_csp():
+            self._set_card_width(TRACE_W)
+        elif self._mode() == FULL:
             self.board.set_state(self.path_states[0])
         elif self._mode() == SENSORLESS:
             self._set_card_width(170)
@@ -1416,7 +1654,12 @@ class PuzzleApp:
                 draw_board(self.board.cv, self.path_states[k][0], self.board.cell)
             self._set_current(k)
             self.step_var.set(f"{k} / {total}")
-            self.move_var.set("Start" if k == 0 else f"{MOVE_LABEL[self.path_moves[k]]}")
+            if self._is_csp():
+                self._draw_event(self.board.cv, k, self.board.cell)
+                text = self._rejected_text(k).replace("\n", "   ")
+                self.move_var.set(self._event_caption(k) + ("\n" + text if text else ""))
+            else:
+                self.move_var.set("Start" if k == 0 else f"{MOVE_LABEL[self.path_moves[k]]}")
             self._scroll_to(k)
         else:
             self._set_current(None)
@@ -1474,6 +1717,8 @@ class PuzzleApp:
             return self._make_sensorless_card(i)
         if self._mode() == PARTIAL:
             return self._make_belief_card(i)
+        if self._is_csp():
+            return self._make_csp_card(i)
         card = tk.Frame(self.path_inner, bg="white", width=CARD_W, height=CARD_H,
                         highlightthickness=2, highlightbackground=CARD_BORDER)
         card.pack_propagate(False)
